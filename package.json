@@ -1,0 +1,12 @@
+{
+  "name": "random-ultimate-market-tool",
+  "private": true,
+  "version": "1.0.0",
+  "scripts": {
+    "tauri": "tauri"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2",
+    "lightweight-charts": "4.2.3"
+  }
+}
