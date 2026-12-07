@@ -115,3 +115,38 @@ tbody td.nm { max-width: 240px; overflow: hidden; text-overflow: ellipsis; color
 ::-webkit-scrollbar { width: 10px; height: 10px; }
 ::-webkit-scrollbar-thumb { background: #2a3442; border-radius: 5px; }
 ::-webkit-scrollbar-track { background: transparent; }
+
+/* 1.1: timeframe settings */
+.tfgear-wrap { position: relative; }
+.tfpop { position: absolute; top: 34px; left: 0; z-index: 60; width: 250px; background: var(--panel2); border: 1px solid var(--line);
+  border-radius: 8px; box-shadow: 0 8px 28px rgba(0,0,0,.5); padding: 8px 10px; }
+.pop-head { font-size: 11px; text-transform: uppercase; letter-spacing: .6px; color: var(--muted); margin-bottom: 6px; }
+.pop-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px 6px; }
+.pop-grid label { display: flex; align-items: center; gap: 4px; cursor: pointer; padding: 3px 2px; border-radius: 4px; }
+.pop-grid label:hover { background: var(--line); }
+.pop-foot { display: flex; gap: 12px; margin-top: 8px; }
+.lnk { background: none; border: 0; color: var(--accent2); cursor: pointer; padding: 0; }
+.symdrop .grp span { opacity: .6; margin-left: 4px; }
+
+/* 1.1: drawing tools */
+.drawbar { width: 40px; flex: 0 0 40px; background: var(--panel); border-right: 1px solid var(--line); display: flex; flex-direction: column;
+  align-items: center; gap: 2px; padding: 6px 0; overflow-y: auto; }
+.drawbar button { width: 32px; height: 30px; background: none; border: 1px solid transparent; border-radius: 6px; cursor: pointer; color: var(--muted);
+  display: flex; align-items: center; justify-content: center; padding: 0; }
+.drawbar button:hover { background: var(--panel2); color: var(--text); }
+.drawbar button.on { background: var(--accent); color: #fff; }
+.drawbar svg { width: 18px; height: 18px; stroke: currentColor; stroke-width: 1.6; fill: none; stroke-linecap: round; stroke-linejoin: round; }
+.drawbar svg circle { fill: currentColor; stroke: none; }
+.drawbar svg rect { fill: none; }
+.dsep { width: 24px; height: 1px; background: var(--line); margin: 4px 0; }
+.dcolor { width: 32px; height: 30px; display: flex; align-items: center; justify-content: center; cursor: pointer; }
+.dcolor input, .drawprops input[type=color] { width: 22px; height: 22px; border: 1px solid var(--line); border-radius: 4px; padding: 0; background: none; cursor: pointer; }
+.draw-canvas { position: absolute; left: 0; top: 0; pointer-events: none; z-index: 3; }
+.drawprops { position: absolute; top: 8px; left: 50%; transform: translateX(-50%); z-index: 8; display: flex; align-items: center; gap: 8px;
+  background: var(--panel2); border: 1px solid var(--line); border-radius: 8px; padding: 5px 10px; box-shadow: 0 6px 20px rgba(0,0,0,.45); font-size: 12px; }
+.drawprops select { padding: 2px 4px; }
+.drawprops button { background: var(--panel); border: 1px solid var(--line); border-radius: 5px; padding: 3px 9px; cursor: pointer; }
+.drawprops button.pd:hover { border-color: var(--down); color: var(--down); }
+.drawprops .pwl { color: var(--muted); }
+.draw-text-input { position: absolute; z-index: 9; background: var(--panel2); border: 1px solid var(--accent); border-radius: 4px; padding: 3px 6px;
+  font: 600 14px "Segoe UI", sans-serif; min-width: 160px; outline: none; }

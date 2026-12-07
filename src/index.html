@@ -27,6 +27,7 @@
       </div>
       <button class="icon-btn" id="starBtn" title="Bookmark this symbol">☆</button>
       <div class="tfs" id="tfBar"></div>
+      <div class="tfgear-wrap"><button class="icon-btn" id="tfGear" title="Choose the timeframes shown in the bar">⚙</button><div class="tfpop hidden" id="tfPop"></div></div>
       <div class="sep"></div>
       <select id="chartType" title="Chart style">
         <option value="candles">Candles</option>
@@ -47,8 +48,10 @@
         <div class="side-head">Recent</div>
         <div class="side-list" id="recentList"></div>
       </aside>
-      <div class="chart-wrap">
+      <div class="drawbar" id="drawBar"></div>
+      <div class="chart-wrap" id="chartWrap">
         <div class="legend" id="legend"></div>
+        <div class="drawprops hidden" id="drawProps"></div>
         <div class="chart" id="chart"></div>
         <div class="chart-msg hidden" id="chartMsg"></div>
         <div class="status" id="status"></div>
@@ -71,6 +74,8 @@
   </section>
 
   <script src="data.js"></script>
+  <script src="sources.js"></script>
+  <script src="draw.js"></script>
   <script src="watch.js"></script>
   <script src="market.js"></script>
   <script src="app.js"></script>

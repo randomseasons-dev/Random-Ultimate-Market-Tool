@@ -1,24 +1,21 @@
-// watch.js - Tab 1: Symbol Watch (chart, timeframes, search, recent + bookmarks).
+// watch.js - Tab 1: Symbol Watch (chart, timeframes, search over every source, recent + bookmarks).
 'use strict';
 
-const store = {
-  get(k, d) { try { const v = localStorage.getItem('rumt.' + k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
-  set(k, v) { try { localStorage.setItem('rumt.' + k, JSON.stringify(v)); } catch (e) { } },
-};
 
 const DEFAULT_RECENT = [
+  mkSym('tv', 'OANDA:XAUUSD', 'Gold spot / U.S. Dollar', 'OANDA'),
+  mkSym('binancef', 'XAUUSDT', 'XAU/USDT perpetual', 'Binance Futures'),
   mkSym('binance', 'BTCUSDT', 'BTC/USDT', 'Binance'),
-  mkSym('yahoo', 'GC=F', 'Gold futures (COMEX)', 'COMEX'),
-  mkSym('yahoo', 'EURUSD=X', 'EUR/USD', 'Forex'),
+  mkSym('tv', 'FX:EURUSD', 'Euro / U.S. Dollar', 'FX'),
   mkSym('vnd', 'VNINDEX', 'VN-Index (HOSE)', 'Vietnam'),
-  mkSym('yahoo', 'AAPL', 'Apple Inc.', 'NASDAQ'),
+  mkSym('tv', 'NASDAQ:AAPL', 'Apple Inc.', 'NASDAQ'),
 ];
 
 const Watch = (() => {
   const $ = id => document.getElementById(id);
   const el = {
-    chart: $('chart'), legend: $('legend'), msg: $('chartMsg'), status: $('status'),
-    input: $('symInput'), drop: $('symDrop'), star: $('starBtn'), tfBar: $('tfBar'),
+    wrap: $('chartWrap'), chart: $('chart'), legend: $('legend'), msg: $('chartMsg'), status: $('status'),
+    input: $('symInput'), drop: $('symDrop'), star: $('starBtn'), tfBar: $('tfBar'), tfGear: $('tfGear'), tfPop: $('tfPop'),
     type: $('chartType'), vol: $('volChk'), log: $('logChk'), fit: $('fitBtn'),
     bmList: $('bmList'), recentList: $('recentList'),
   };
@@ -27,14 +24,15 @@ const Watch = (() => {
   let bookmarks = store.get('bookmarks', []);
   let sym = store.get('lastSym', recent[0] || DEFAULT_RECENT[0]);
   let tf = store.get('lastTf', '1h');
+  if (!TFS.some(t => t.k === tf)) tf = '1h';
+  let tfShown = store.get('tfShown', DEFAULT_TF_BAR).filter(k => TFS.some(t => t.k === k));
   let ctype = store.get('chartType', 'candles');
   let showVol = store.get('showVol', true);
   let logScale = store.get('logScale', false);
 
-  let bars = [];        // UTC bars
-  let offset = 0;       // seconds added for display
-  let more = false, loadingOlder = false, gen = 0;
-  let stopLive = null;
+  let bars = [];        // intraday: UTC seconds; daily+: trading date 00:00 UTC
+  let shift = 0;        // seconds added for display (intraday = your local time)
+  let session = null, loadingOlder = false, gen = 0;
   let dec = 2;
   const quotes = {};    // id -> {price, chg}
 
@@ -61,10 +59,10 @@ const Watch = (() => {
     else if (ctype === 'bars') main = chart.addBarSeries({ upColor: UP, downColor: DOWN, thinBars: false, priceFormat: pf });
     else if (ctype === 'hollow') main = chart.addCandlestickSeries({ upColor: 'rgba(0,0,0,0)', downColor: DOWN, borderUpColor: UP, borderDownColor: DOWN, wickUpColor: UP, wickDownColor: DOWN, priceFormat: pf });
     else main = chart.addCandlestickSeries({ upColor: UP, downColor: DOWN, borderUpColor: UP, borderDownColor: DOWN, wickUpColor: UP, wickDownColor: DOWN, priceFormat: pf });
+    Draw.refresh();
   }
 
-  // display transforms
-  const shown = b => b.time + offset;
+  const shown = b => b.time + shift;
   function heikin(list) {
     const out = [];
     let p = null;
@@ -82,23 +80,24 @@ const Watch = (() => {
     return src.map(b => ({ time: shown(b), open: b.open, high: b.high, low: b.low, close: b.close }));
   }
   const volPoint = b => ({ time: shown(b), value: b.volume || 0, color: b.close >= b.open ? 'rgba(38,166,154,.45)' : 'rgba(239,83,80,.45)' });
-  function render(keepView) {
-    const range = keepView ? chart.timeScale().getVisibleLogicalRange() : null;
+  function render(keepShift) {
+    const range = keepShift ? chart.timeScale().getVisibleLogicalRange() : null;
     main.setData(seriesData());
     volSeries.setData(showVol ? bars.map(volPoint) : []);
-    if (range && keepView.shift) chart.timeScale().setVisibleLogicalRange({ from: range.from + keepView.shift, to: range.to + keepView.shift });
+    if (range) chart.timeScale().setVisibleLogicalRange({ from: range.from + keepShift, to: range.to + keepShift });
     updateLegend(null);
+    Draw.refresh();
   }
 
   // ---------- legend ----------
   function updateLegend(idx) {
-    if (!bars.length) { el.legend.innerHTML = `<div class="t">${esc(sym.code)}<small>${esc(sym.name)}</small></div>`; return; }
+    const head = `<div class="t">${esc(sym.code)}<small>${esc(sym.name)} · ${esc(tf)} · ${esc(srcLabel(sym.src))}${sym.ex && sym.ex !== srcLabel(sym.src) ? ' · ' + esc(sym.ex) : ''}</small></div>`;
+    if (!bars.length) { el.legend.innerHTML = head; return; }
     const i = idx == null ? bars.length - 1 : idx;
     const b = bars[i], prev = i > 0 ? bars[i - 1].close : b.open;
     const ch = b.close - prev, pc = prev ? ch / prev * 100 : 0;
     const cls = ch >= 0 ? 'up' : 'down';
-    el.legend.innerHTML =
-      `<div class="t">${esc(sym.code)}<small>${esc(sym.name)} · ${esc(tf)} · ${esc(sym.ex || SRC_LABEL[sym.src])}</small></div>` +
+    el.legend.innerHTML = head +
       `<div class="o"><span>O <b class="${cls}">${fmtPrice(b.open, dec)}</b></span><span>H <b class="${cls}">${fmtPrice(b.high, dec)}</b></span>` +
       `<span>L <b class="${cls}">${fmtPrice(b.low, dec)}</b></span><span>C <b class="${cls}">${fmtPrice(b.close, dec)}</b></span>` +
       `<span class="${cls}">${ch >= 0 ? '+' : ''}${fmtPrice(ch, dec)} (${fmtPct(pc)})</span>` +
@@ -106,7 +105,7 @@ const Watch = (() => {
   }
   chart.subscribeCrosshairMove(p => {
     if (!p || !p.time || !bars.length) return updateLegend(null);
-    const t = p.time - offset;
+    const t = p.time - shift;
     let lo = 0, hi = bars.length - 1;
     while (lo < hi) { const m = (lo + hi + 1) >> 1; if (bars[m].time <= t) lo = m; else hi = m - 1; }
     updateLegend(lo);
@@ -114,41 +113,50 @@ const Watch = (() => {
 
   // ---------- load ----------
   function setMsg(t) { el.msg.textContent = t || ''; el.msg.classList.toggle('hidden', !t); }
+  let liveState = ['', ''];
   function setStatus(kind, text) {
-    const src = SRC_LABEL[sym.src];
-    el.status.innerHTML = `<span>${esc(src)} · ${esc(sym.code)}</span><span>${bars.length} bars</span>` +
-      `<span class="${kind === 'live' ? 'live' : kind === 'err' ? 'err' : ''}">${kind === 'live' ? '● ' : ''}${esc(text || '')}</span>` +
-      `<span>Times: ${offset === -new Date().getTimezoneOffset() * 60 ? 'your local time' : 'exchange time (UTC' + (offset >= 0 ? '+' : '') + (offset / 3600) + ')'}</span>`;
+    if (kind != null) liveState = [kind, text];
+    const [k, t] = liveState;
+    const built = session && session.baseTf && session.baseTf !== tf ? ` · ${tf} built from ${session.baseTf}` : '';
+    el.status.innerHTML = `<span>${esc(srcLabel(sym.src))} · ${esc(sym.code)}${built}</span><span>${bars.length} bars</span>` +
+      `<span class="${k === 'live' ? 'live' : k === 'err' ? 'err' : ''}">${k === 'live' ? '● ' : ''}${esc(t || '')}</span>` +
+      `<span>${isIntraday(tf) ? 'Times: your local time' : 'Dates: trading day'}</span>`;
   }
 
   async function load() {
     const my = ++gen;
-    if (stopLive) { stopLive(); stopLive = null; }
-    bars = []; more = false;
-    setMsg('Loading ' + sym.code + ' ' + tf + '...');
+    if (session) { session.stop(); session = null; }
+    bars = [];
+    setMsg('Loading ' + sym.code + ' ' + tf + ' from ' + srcLabel(sym.src) + '...');
     updateLegend(null);
+    Draw.setSymbol(sym.id);
+    let s = null;
     try {
-      let r;
-      try { r = await loadBars(sym, tf); }
+      let out;
+      try { s = ChartSession(sym, tf); out = await s.initial(); }
       catch (e) {
-        if (!sym.alt) throw e;
-        sym = Object.assign({}, sym, { code: sym.alt, id: sym.src + ':' + sym.alt, alt: null });
-        r = await loadBars(sym, tf);
-        saveLast();
+        if (!sym.fallback || my !== gen) throw e;
+        // TradingView failed: use the free fallback source
+        const fb = sym.fallback;
+        setMsg(`${srcLabel(sym.src)} failed (${e.message}); loading ${fb.code} from ${srcLabel(fb.src)}...`);
+        sym = Object.assign({}, fb); saveLast(); refreshStar(); renderSide(); Draw.setSymbol(sym.id);
+        s = ChartSession(sym, tf); out = await s.initial();
       }
-      if (my !== gen) return;
-      bars = r.bars; offset = r.offset; more = r.more;
-      if (!bars.length) throw new Error('no bars for this timeframe');
-      dec = decimalsFor(bars[bars.length - 1].close);
-      if (bars[bars.length - 1].close >= 1000 && sym.src === 'vnd') dec = 2;
+      if (my !== gen) { s.stop(); return; }
+      session = s;
+      bars = out;
+      shift = isIntraday(tf) ? -new Date().getTimezoneOffset() * 60 : 0;
+      const ps = s.info && s.info.pricescale;
+      dec = ps ? Math.max(0, Math.round(Math.log10(ps))) : decimalsFor(bars[bars.length - 1].close);
       makeMain();
       chart.applyOptions({ timeScale: { timeVisible: isIntraday(tf), secondsVisible: false } });
-      render(false);
+      render(0);
       chart.timeScale().setVisibleLogicalRange({ from: bars.length - 150, to: bars.length + 8 });
       setMsg('');
       setStatus('', 'Loaded');
-      stopLive = liveFeed(sym, tf, () => (bars.length ? bars[bars.length - 1].time : 0), onLiveBar, (k, t) => { if (my === gen) setStatus(k, t); });
+      s.start(onLiveBar, (k, t) => { if (my === gen) setStatus(k, t); });
     } catch (e) {
+      if (s) s.stop();
       if (my !== gen) return;
       if (!main) makeMain();
       main.setData([]); volSeries.setData([]);
@@ -160,7 +168,14 @@ const Watch = (() => {
   function onLiveBar(b) {
     if (!bars.length) return;
     const last = bars[bars.length - 1];
-    if (b.time < last.time) return;
+    if (b.time < last.time) {
+      // a correction to a recent bar
+      const i = bars.findIndex(x => x.time === b.time);
+      if (i < 0) return;
+      bars[i] = b;
+      render(0);
+      return;
+    }
     if (b.time === last.time) bars[bars.length - 1] = b; else bars.push(b);
     if (ctype === 'heikin') {
       const ha = heikin(bars.slice(-300));
@@ -175,19 +190,19 @@ const Watch = (() => {
 
   // older history on scroll-left
   chart.timeScale().subscribeVisibleLogicalRangeChange(async r => {
-    if (!r || !more || loadingOlder || !bars.length || r.from > 30) return;
+    Draw.refresh();
+    if (!r || !session || !session.more || loadingOlder || !bars.length || r.from > 30) return;
     loadingOlder = true;
-    const my = gen;
+    const my = gen, s = session;
     try {
-      const res = await loadBars(sym, tf, bars[0].time);
-      if (my !== gen) return;
-      const older = res.bars.filter(b => b.time < bars[0].time);
-      if (!older.length) { more = false; return; }
-      bars = older.concat(bars);
-      more = res.more;
-      render({ shift: older.length });
-      setStatus('live', 'Loaded older history');
-    } catch (e) { more = false; }
+      const out = await s.older();
+      if (my !== gen || !out) return;
+      const added = out.length - bars.length;
+      if (added <= 0) return;
+      bars = out;
+      render(added);
+      setStatus(null);
+    } catch (e) { /* keep what we have */ }
     finally { loadingOlder = false; }
   });
 
@@ -212,9 +227,9 @@ const Watch = (() => {
   function rowHtml(s, listName) {
     const q = quotes[s.id];
     const cls = q && q.chg != null ? (q.chg >= 0 ? 'up' : 'down') : '';
-    return `<div class="row ${s.id === sym.id ? 'cur' : ''}" data-list="${listName}" data-id="${esc(s.id)}" title="${esc(s.name)}">` +
+    return `<div class="row ${s.id === sym.id ? 'cur' : ''}" data-list="${listName}" data-id="${esc(s.id)}" title="${esc(s.name)} · ${esc(srcLabel(s.src))}">` +
       `<span class="c">${esc(s.code)}</span><span class="p">${q && q.price != null ? fmtPrice(q.price) : ''}</span>` +
-      `<span class="n">${esc(s.name)}</span><span class="x ${cls}">${q && q.chg != null ? fmtPct(q.chg) : ''}</span></div>`;
+      `<span class="n">${esc(srcLabel(s.src))} · ${esc(s.name)}</span><span class="x ${cls}">${q && q.chg != null ? fmtPct(q.chg) : ''}</span></div>`;
   }
   function renderSide() {
     el.bmList.innerHTML = bookmarks.length ? bookmarks.map(s => rowHtml(s, 'bm')).join('') : '<div class="empty">Click ☆ to bookmark a symbol</div>';
@@ -241,7 +256,7 @@ const Watch = (() => {
     const worker = async () => {
       while (i < all.length) {
         const s = all[i++];
-        try { quotes[s.id] = await quoteOf(s); } catch (e) { }
+        try { quotes[s.id] = await withTimeout(quoteOf(s), 10000); } catch (e) { }
       }
     };
     await Promise.all([worker(), worker(), worker()]);
@@ -250,26 +265,29 @@ const Watch = (() => {
   }
 
   // ---------- search dropdown ----------
-  let items = [], selIdx = -1, searchTimer = null, searchGen = 0;
-  function showDrop(groups) {
+  const GROUP_ORDER = ['Bookmarks & recent', 'TradingView · live broker & exchange feeds', ...CRYPTO_SOURCES.map(s => s.label), 'Yahoo Finance', 'Vietnam · VNDirect'];
+  let items = [], selIdx = -1, searchTimer = null, searchGen = 0, groups = {}, searching = false;
+  function showDrop() {
     items = [];
     let html = '';
-    for (const [title, list] of groups) {
-      if (!list.length) continue;
-      html += `<div class="grp">${esc(title)}</div>`;
+    for (const title of GROUP_ORDER) {
+      const list = groups[title];
+      if (!list || !list.length) continue;
+      html += `<div class="grp">${esc(title)} <span>${list.length}</span></div>`;
       for (const s of list) {
         html += `<div class="it" data-i="${items.length}"><span class="code">${esc(s.code)}</span><span class="nm">${esc(s.name)}</span>` +
-          `<span class="src">${esc(s.ex || SRC_LABEL[s.src])}</span><span class="bm">${isBm(s) ? '★' : ''}</span></div>`;
+          `<span class="src">${esc(s.ex || srcLabel(s.src))}</span><span class="bm">${isBm(s) ? '★' : ''}</span></div>`;
         items.push(s);
       }
     }
-    if (!html) html = '<div class="grp">No matches</div>';
+    if (searching) html += '<div class="grp">Searching all sources...</div>';
+    else if (!items.length) html += '<div class="grp">No matches</div>';
     el.drop.innerHTML = html;
     el.drop.classList.remove('hidden');
     selIdx = -1;
   }
   function hideDrop() { el.drop.classList.add('hidden'); }
-  function defaultDrop() { showDrop([['Bookmarks', bookmarks], ['Recent', recent]]); }
+  function defaultDrop() { groups = { 'Bookmarks & recent': bookmarks.concat(recent.filter(r => !isBm(r))) }; searching = false; showDrop(); }
   el.input.addEventListener('focus', () => { el.input.select(); if (!el.input.value.trim()) defaultDrop(); });
   el.input.addEventListener('input', () => {
     clearTimeout(searchTimer);
@@ -278,13 +296,20 @@ const Watch = (() => {
     const ql = q.toLowerCase();
     const local = bookmarks.concat(recent).filter((s, i, a) => a.findIndex(x => x.id === s.id) === i &&
       (s.code.toLowerCase().includes(ql) || s.name.toLowerCase().includes(ql)));
-    showDrop([['Bookmarks & recent', local], ['Searching...', []]]);
+    groups = { 'Bookmarks & recent': local };
+    searching = true;
+    showDrop();
     searchTimer = setTimeout(async () => {
       const my = ++searchGen;
-      const res = await searchSymbols(q).catch(() => []);
-      if (my !== searchGen || el.input.value.trim() !== q) return;
-      showDrop([['Bookmarks & recent', local], ['Search results', res.filter(r => !local.some(l => l.id === r.id))]]);
-    }, 280);
+      await searchAll(q, (title, list) => {
+        if (my !== searchGen) return;
+        groups[title] = list.filter(r => !local.some(l => l.id === r.id));
+        const keepScroll = el.drop.scrollTop;
+        showDrop(); el.drop.scrollTop = keepScroll;
+      }).catch(() => { });
+      if (my !== searchGen) return;
+      searching = false; showDrop();
+    }, 300);
   });
   el.input.addEventListener('keydown', e => {
     const its = el.drop.querySelectorAll('.it');
@@ -301,52 +326,83 @@ const Watch = (() => {
   });
   el.drop.addEventListener('mousedown', e => {
     const it = e.target.closest('.it');
-    if (!it) return;
     e.preventDefault();
+    if (!it) return;
     open(items[+it.dataset.i]);
     el.input.blur();
   });
   el.input.addEventListener('blur', () => setTimeout(hideDrop, 120));
 
-  // ---------- toolbar ----------
-  el.tfBar.innerHTML = TFS.map(t => `<button data-tf="${t.k}">${t.k}</button>`).join('');
-  function refreshTf() { el.tfBar.querySelectorAll('button').forEach(b => b.classList.toggle('active', b.dataset.tf === tf)); }
+  // ---------- timeframe bar + settings ----------
+  function renderTfBar() {
+    const keys = TFS.map(t => t.k).filter(k => tfShown.includes(k) || k === tf);
+    el.tfBar.innerHTML = keys.map(k => `<button data-tf="${k}" class="${k === tf ? 'active' : ''}">${k}</button>`).join('');
+  }
   el.tfBar.addEventListener('click', e => {
     const b = e.target.closest('button');
     if (!b || b.dataset.tf === tf) return;
-    tf = b.dataset.tf; saveLast(); refreshTf(); load();
+    tf = b.dataset.tf; saveLast(); renderTfBar(); load();
   });
+  function renderTfPop() {
+    el.tfPop.innerHTML = '<div class="pop-head">Timeframes in the bar</div><div class="pop-grid">' +
+      TFS.map(t => `<label><input type="checkbox" data-k="${t.k}" ${tfShown.includes(t.k) ? 'checked' : ''}> ${t.k}</label>`).join('') +
+      '</div><div class="pop-foot"><button class="lnk" data-act="all">All</button><button class="lnk" data-act="def">Default</button></div>';
+  }
+  el.tfGear.addEventListener('click', e => {
+    e.stopPropagation();
+    if (el.tfPop.classList.contains('hidden')) { renderTfPop(); el.tfPop.classList.remove('hidden'); }
+    else el.tfPop.classList.add('hidden');
+  });
+  el.tfPop.addEventListener('click', e => e.stopPropagation());
+  el.tfPop.addEventListener('change', e => {
+    const k = e.target.dataset.k;
+    if (!k) return;
+    tfShown = e.target.checked ? [...new Set(tfShown.concat(k))] : tfShown.filter(x => x !== k);
+    if (!tfShown.length) tfShown = [tf];
+    store.set('tfShown', tfShown); renderTfBar();
+  });
+  el.tfPop.addEventListener('click', e => {
+    const a = e.target.dataset.act;
+    if (!a) return;
+    tfShown = a === 'all' ? TFS.map(t => t.k) : DEFAULT_TF_BAR.slice();
+    store.set('tfShown', tfShown); renderTfBar(); renderTfPop();
+  });
+  document.addEventListener('click', () => el.tfPop.classList.add('hidden'));
+
+  // ---------- toolbar ----------
   el.type.value = ctype;
-  el.type.addEventListener('change', () => { ctype = el.type.value; store.set('chartType', ctype); makeMain(); render(false); });
+  el.type.addEventListener('change', () => { ctype = el.type.value; store.set('chartType', ctype); makeMain(); render(0); });
   el.vol.checked = showVol;
   el.vol.addEventListener('change', () => { showVol = el.vol.checked; store.set('showVol', showVol); volSeries.setData(showVol ? bars.map(volPoint) : []); });
   el.log.checked = logScale;
-  const applyLog = () => chart.priceScale('right').applyOptions({ mode: logScale ? LightweightCharts.PriceScaleMode.Logarithmic : LightweightCharts.PriceScaleMode.Normal });
+  const applyLog = () => { chart.priceScale('right').applyOptions({ mode: logScale ? LightweightCharts.PriceScaleMode.Logarithmic : LightweightCharts.PriceScaleMode.Normal }); Draw.refresh(); };
   applyLog();
   el.log.addEventListener('change', () => { logScale = el.log.checked; store.set('logScale', logScale); applyLog(); });
   el.fit.addEventListener('click', () => { if (bars.length) chart.timeScale().setVisibleLogicalRange({ from: bars.length - 150, to: bars.length + 8 }); chart.priceScale('right').applyOptions({ autoScale: true }); });
   el.star.addEventListener('click', () => toggleBookmark(sym));
 
-  // keyboard: typing anywhere on the chart page jumps to the search box
+  // typing a letter anywhere on the chart page jumps to the search box
   document.addEventListener('keydown', e => {
     if (!document.getElementById('page-watch').classList.contains('active')) return;
     if (document.activeElement && /INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName)) return;
-    if (e.key.length === 1 && /[a-z0-9^]/i.test(e.key) && !e.ctrlKey && !e.altKey) { el.input.value = ''; el.input.focus(); }
+    if (e.key.length === 1 && /[a-z0-9^]/i.test(e.key) && !e.ctrlKey && !e.altKey && !e.metaKey) { el.input.value = ''; el.input.focus(); }
   });
 
   // ---------- public ----------
   function open(s) {
     sym = Object.assign({}, s);
     el.input.value = '';
-    el.input.placeholder = s.code + ' — ' + s.name;
+    el.input.placeholder = s.code + ' — ' + s.name + ' · ' + srcLabel(s.src);
     pushRecent(sym); saveLast(); refreshStar(); renderSide();
     load();
-    quoteOf(sym).then(q => { quotes[sym.id] = q; renderSide(); }).catch(() => { });
+    withTimeout(quoteOf(sym), 10000).then(q => { quotes[sym.id] = q; renderSide(); }).catch(() => { });
   }
 
   function init() {
-    makeMain(); refreshTf();
+    Draw.init({ chart, getMain: () => main, getBars: () => bars, getTfSec: () => tfSec(tf), wrap: el.wrap, bar: $('drawBar'), props: $('drawProps') });
+    makeMain(); renderTfBar();
     open(sym);
+    preloadLists();
     refreshQuotes();
     setInterval(refreshQuotes, 30000);
   }
