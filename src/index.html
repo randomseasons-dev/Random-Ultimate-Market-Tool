@@ -15,6 +15,7 @@
       <button class="tab" data-tab="market">Market Analysis</button>
     </nav>
     <div class="clock" id="clock"></div>
+    <button class="icon-btn" id="themeBtn" title="App colour theme and performance">🎨</button>
   </header>
 
   <!-- TAB 1: SYMBOL WATCH -->
@@ -29,16 +30,7 @@
       <div class="tfs" id="tfBar"></div>
       <div class="tfgear-wrap"><button class="icon-btn" id="tfGear" title="Choose the timeframes shown in the bar">⚙</button><div class="tfpop hidden" id="tfPop"></div></div>
       <div class="sep"></div>
-      <select id="chartType" title="Chart style">
-        <option value="candles">Candles</option>
-        <option value="bars">Bars</option>
-        <option value="hollow">Hollow candles</option>
-        <option value="heikin">Heikin Ashi</option>
-        <option value="line">Line</option>
-        <option value="area">Area</option>
-      </select>
-      <label class="chk"><input type="checkbox" id="volChk" checked /> Volume</label>
-      <label class="chk"><input type="checkbox" id="logChk" /> Log</label>
+      <div class="pop-wrap"><button class="icon-btn chartbtn" id="chartBtn" title="Chart type, volume, log scale and colour scheme"></button><div class="chartpop hidden" id="chartPop"></div></div>
       <button class="icon-btn" id="fitBtn" title="Reset zoom">⤢</button>
     </div>
     <div class="watch-body">
@@ -49,13 +41,12 @@
         <div class="side-list" id="recentList"></div>
       </aside>
       <div class="drawbar" id="drawBar"></div>
-      <div class="chart-wrap" id="chartWrap">
-        <div class="legend" id="legend"></div>
-        <div class="drawprops hidden" id="drawProps"></div>
-        <div class="chart" id="chart"></div>
-        <div class="chart-msg hidden" id="chartMsg"></div>
-        <div class="status" id="status"></div>
-      </div>
+      <div class="panes" id="panes"></div>
+    </div>
+    <div class="wstatus">
+      <div class="pop-wrap"><button class="sbtn" id="winBtn" title="Show 1 to 4 chart windows"></button><div class="winpop hidden" id="winPop"></div></div>
+      <button class="sbtn hidden" id="eqBtn" title="Make all windows the same size again">⟲ Equal sizes</button>
+      <div class="stext" id="statusText"></div>
     </div>
   </section>
 
@@ -63,6 +54,7 @@
   <section class="page" id="page-market">
     <div class="filters" id="filters"></div>
     <div class="results-bar">
+      <button class="expand-btn" id="mkExpand" title="Show the symbol list full size">▲</button>
       <div id="resultsTitle" class="results-title"></div>
       <input id="resultFilter" type="text" placeholder="Filter rows..." spellcheck="false" />
       <button class="btn" id="refreshBtn">Refresh</button>
@@ -75,6 +67,7 @@
 
   <script src="data.js"></script>
   <script src="sources.js"></script>
+  <script src="theme.js"></script>
   <script src="draw.js"></script>
   <script src="watch.js"></script>
   <script src="market.js"></script>

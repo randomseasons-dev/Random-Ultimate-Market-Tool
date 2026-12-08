@@ -209,6 +209,12 @@ const Market = (() => {
     if (tr) { const r = rows.find(x => x.s === tr.dataset.s); if (r) view(r); }
   });
   $('refreshBtn').addEventListener('click', load);
+  // the symbol list can take the whole page (filters hidden); click again to go back
+  $('mkExpand').addEventListener('click', () => {
+    const on = document.getElementById('page-market').classList.toggle('expanded');
+    $('mkExpand').textContent = on ? '▼' : '▲';
+    $('mkExpand').title = on ? 'Back to the normal view' : 'Show the symbol list full size';
+  });
   let ft = null;
   $('resultFilter').addEventListener('input', e => { clearTimeout(ft); ft = setTimeout(() => { textFilter = e.target.value.trim(); renderTable(); }, 150); });
 

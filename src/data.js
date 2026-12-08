@@ -145,6 +145,23 @@ function cleanBars(bars) {
   return out;
 }
 
+// ---------- CPU saver ----------
+// Higher timeframes redraw and poll less often. Hidden / minimised app: no redraws, no polls.
+const Perf = {
+  saver: store.get('cpuSaver', true),
+  setSaver(v) { this.saver = !!v; store.set('cpuSaver', this.saver); },
+  // ms between chart redraws (and REST polls) for a timeframe, per the user's rates
+  rate(k) {
+    const s = tfSec(k);
+    return s <= 60 ? 1000 : s <= 900 ? 5000 : s <= 14400 ? 10000 : 60000;
+  },
+  drawMs(k, active) { return this.saver ? this.rate(k) * (active ? 1 : 2) : 0; },
+  pollMs(k, active, src) {
+    if (!this.saver) return (src.poll || 2000) * (isIntraday(k) ? 1 : 3);
+    return Math.max(this.rate(k) * (active ? 1 : 2), src.poll || 0);
+  },
+};
+
 // UTC offset (seconds) of an IANA time zone right now.
 function tzOffset(tz) {
   try {

@@ -23,6 +23,7 @@ const App = (() => {
     const clk = document.getElementById('clock');
     const tick = () => { const d = new Date(); clk.textContent = d.toLocaleString('en-GB', { hour12: false }) + '  (UTC' + (d.getTimezoneOffset() <= 0 ? '+' : '-') + Math.abs(d.getTimezoneOffset() / 60) + ')'; };
     tick(); setInterval(tick, 1000);
+    Theme.init();
     Watch.init();
     Market.init();
   }

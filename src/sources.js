@@ -249,78 +249,118 @@ const TV_HEAD = { Origin: 'https://www.tradingview.com' };
 const tvFrame = o => { const s = typeof o === 'string' ? o : JSON.stringify(o); return `~m~${s.length}~m~${s}`; };
 function tvParts(data) { return String(data).split(/~m~\d+~m~/).filter(Boolean); }
 
-// One chart series over one socket.
-function tvBase(code, k) {
-  let sock = null, closed = false, onBars = null, onState = null, info = null;
-  let firstWait = null, moreWait = null, lastBars = [];
-  const cs = 'cs_' + Math.random().toString(36).slice(2, 10);
-  const send = (m, p) => sock && sock.send(tvFrame({ m, p }));
-  const toBars = s => (s || []).map(x => ({ time: x.v[0], open: x.v[1], high: x.v[2], low: x.v[3], close: x.v[4], volume: x.v[5] || 0 }));
-
+// One shared TradingView socket for every chart and the quote list (one connection, many sessions).
+const TvMux = (() => {
+  let sock = null, opening = null;
+  const subs = new Map();      // session id -> { onMsg(j), onClose(reason) }
   function onMsg(data) {
     for (const part of tvParts(data)) {
-      if (part.startsWith('~h~')) { sock.send(tvFrame(part)); continue; }
+      if (part.startsWith('~h~')) { if (sock) sock.send(tvFrame(part)); continue; }
       let j; try { j = JSON.parse(part); } catch (e) { continue; }
-      if (j.m === 'symbol_resolved') info = j.p[2];
-      else if (j.m === 'timescale_update') {
-        const bars = toBars(j.p[1] && j.p[1].sds_1 && j.p[1].sds_1.s);
-        if (firstWait) { const w = firstWait; firstWait = null; w.ok(bars); }
-        else if (moreWait) { const w = moreWait; moreWait = null; w.ok(bars); }
-        else if (onBars && bars.length) onBars(bars);
-      } else if (j.m === 'du') {
-        const bars = toBars(j.p[1] && j.p[1].sds_1 && j.p[1].sds_1.s);
-        if (bars.length) { lastBars = bars; if (onBars) onBars(bars); }
-      } else if (j.m === 'series_completed' && moreWait) {
-        // nothing older arrived
-        setTimeout(() => { if (moreWait) { const w = moreWait; moreWait = null; w.ok([]); } }, 1500);
-      } else if (/symbol_error|series_error|critical_error|protocol_error/.test(j.m)) {
-        const msg = j.m + ': ' + JSON.stringify(j.p.slice(1)).slice(0, 120);
-        if (firstWait) { const w = firstWait; firstWait = null; w.err(new Error(msg)); }
-        else if (onState) onState('err', msg);
-      }
+      const h = j.p && subs.get(j.p[0]);
+      if (h) h.onMsg(j);
     }
   }
+  async function ensure() {
+    if (sock) return;
+    if (!opening) opening = (async () => {
+      const s = await WsBridge.open(TV_WS, TV_HEAD, onMsg, reason => {
+        sock = null; opening = null;
+        const all = [...subs.values()];
+        subs.clear();
+        all.forEach(h => { try { h.onClose(reason); } catch (e) { } });
+      });
+      s.send(tvFrame({ m: 'set_auth_token', p: ['unauthorized_user_token'] }));
+      sock = s;
+    })().catch(e => { opening = null; throw e; });
+    await opening;
+  }
+  return {
+    async join(id, h) { await ensure(); subs.set(id, h); },
+    send(m, p) { if (sock) sock.send(tvFrame({ m, p })); },
+    leave(id, delMsg) { if (subs.delete(id) && sock && delMsg) sock.send(tvFrame({ m: delMsg, p: [id] })); },
+  };
+})();
+
+// One chart series (its own chart session on the shared socket).
+function tvBase(code, k) {
+  let closed = false, onBars = null, onState = null, info = null, cs = null;
+  let firstWait = null, moreWait = null, lastBars = [];
+  const send = (m, p) => TvMux.send(m, p);
+  const toBars = s => (s || []).map(x => ({ time: x.v[0], open: x.v[1], high: x.v[2], low: x.v[3], close: x.v[4], volume: x.v[5] || 0 }));
+
+  function onMsg(j) {
+    if (j.m === 'symbol_resolved') info = j.p[2];
+    else if (j.m === 'timescale_update') {
+      const bars = toBars(j.p[1] && j.p[1].sds_1 && j.p[1].sds_1.s);
+      if (firstWait) { const w = firstWait; firstWait = null; w.ok(bars); }
+      else if (moreWait) { const w = moreWait; moreWait = null; w.ok(bars); }
+      else if (onBars && bars.length) onBars(bars);
+    } else if (j.m === 'du') {
+      const bars = toBars(j.p[1] && j.p[1].sds_1 && j.p[1].sds_1.s);
+      if (bars.length) { lastBars = bars; if (onBars) onBars(bars); }
+    } else if (j.m === 'series_completed' && moreWait) {
+      setTimeout(() => { if (moreWait) { const w = moreWait; moreWait = null; w.ok([]); } }, 1500);
+    } else if (/symbol_error|series_error|critical_error|protocol_error/.test(j.m)) {
+      const msg = j.m + ': ' + JSON.stringify(j.p.slice(1)).slice(0, 120);
+      if (firstWait) { const w = firstWait; firstWait = null; w.err(new Error(msg)); }
+      else if (onState) onState('err', msg);
+    }
+  }
+  function onClose(reason) {
+    cs = null;
+    if (firstWait) { const w = firstWait; firstWait = null; w.err(new Error('TradingView: ' + reason)); return; }
+    if (moreWait) { const w = moreWait; moreWait = null; w.ok([]); }
+    if (!closed) { if (onState) onState('err', 'TradingView connection lost, reconnecting...'); setTimeout(reconnect, 3000); }
+  }
   async function connect(nBars) {
-    sock = await WsBridge.open(TV_WS, TV_HEAD, onMsg, reason => {
-      sock = null;
-      if (firstWait) { const w = firstWait; firstWait = null; w.err(new Error('TradingView: ' + reason)); return; }
-      if (!closed) { if (onState) onState('err', 'TradingView connection lost, reconnecting...'); setTimeout(reconnect, 3000); }
-    });
-    send('set_auth_token', ['unauthorized_user_token']);
+    const id = 'cs_' + Math.random().toString(36).slice(2, 10);
+    await TvMux.join(id, { onMsg, onClose });
+    cs = id;
     send('chart_create_session', [cs, '']);
     send('switch_timezone', [cs, 'Etc/UTC']);
     send('resolve_symbol', [cs, 'sds_sym_1', '=' + JSON.stringify({ symbol: code, adjustment: 'splits' })]);
     send('create_series', [cs, 'sds_1', 's1', 'sds_sym_1', TV_RES[k], nBars, '']);
   }
+  const leave = () => { if (cs) { TvMux.leave(cs, 'chart_delete_session'); cs = null; } };
   async function reconnect() {
     if (closed) return;
     try {
       const p = new Promise((ok, err) => (firstWait = { ok, err }));
       await connect(300);
       const bars = await withTimeout(p, 15000, 'TradingView');
+      if (closed) return;
       if (onBars) onBars(bars);
       if (onState) onState('live', 'Live (TradingView)');
-    } catch (e) { if (!closed) setTimeout(reconnect, 5000); }
+    } catch (e) { firstWait = null; leave(); if (!closed) setTimeout(reconnect, 5000); }
   }
   return {
     async initial() {
-      const p = new Promise((ok, err) => (firstWait = { ok, err }));
-      await connect(1000);
-      try {
-        const bars = await withTimeout(p, 15000, 'TradingView');
-        if (!bars.length) throw new Error('no bars for this timeframe');
-        return { bars, more: true, off: info && info.timezone ? tzOffset(info.timezone) : 0, info };
-      } catch (e) { this.stop(); throw e; }
+      // a dropped connection during the first load is retried (a wrong symbol is not)
+      for (let attempt = 1; ; attempt++) {
+        const p = new Promise((ok, err) => (firstWait = { ok, err }));
+        try {
+          await connect(1000);
+          const bars = await withTimeout(p, 15000, 'TradingView');
+          if (!bars.length) throw new Error('no bars for this timeframe');
+          return { bars, more: true, off: info && info.timezone ? tzOffset(info.timezone) : 0, info };
+        } catch (e) {
+          firstWait = null; leave();
+          const dropped = /^TradingView: |timed out/.test(e.message);
+          if (!dropped || attempt >= 3 || closed) { this.stop(); throw e; }
+          await new Promise(r => setTimeout(r, 1000 * attempt));
+        }
+      }
     },
     async older() {
-      if (!sock) return { bars: [], more: false };
+      if (!cs) return { bars: [], more: false };
       const p = new Promise(ok => (moreWait = { ok }));
       send('request_more_data', [cs, 'sds_1', 1000]);
       const bars = await withTimeout(p, 15000, 'TradingView').catch(() => []);
       return { bars, more: bars.length > 0 };
     },
     start(cb, st) { onBars = cb; onState = st; st('live', 'Live (TradingView)'); if (lastBars.length) cb(lastBars); },
-    stop() { closed = true; if (sock) { sock.close(); sock = null; } },
+    stop() { closed = true; leave(); },
   };
 }
 
@@ -348,36 +388,30 @@ async function tvSearch(q) {
   return out;
 }
 
-// Live quotes for the side bar, one shared socket.
+// Live quotes for the side bar (a quote session on the shared socket).
 const TvQuotes = (() => {
-  let sock = null, opening = null;
+  let joined = null;
   const qs = 'qs_' + Math.random().toString(36).slice(2, 10);
   const cache = new Map(), added = new Set();
-  function onMsg(data) {
-    for (const part of tvParts(data)) {
-      if (part.startsWith('~h~')) { sock && sock.send(tvFrame(part)); continue; }
-      let j; try { j = JSON.parse(part); } catch (e) { continue; }
-      if (j.m === 'qsd' && j.p[1] && j.p[1].v) {
-        const o = cache.get(j.p[1].n) || {};
-        if (j.p[1].v.lp != null) o.price = j.p[1].v.lp;
-        if (j.p[1].v.chp != null) o.chg = j.p[1].v.chp;
-        cache.set(j.p[1].n, o);
-      }
+  function onMsg(j) {
+    if (j.m === 'qsd' && j.p[1] && j.p[1].v) {
+      const o = cache.get(j.p[1].n) || {};
+      if (j.p[1].v.lp != null) o.price = j.p[1].v.lp;
+      if (j.p[1].v.chp != null) o.chg = j.p[1].v.chp;
+      cache.set(j.p[1].n, o);
     }
   }
   async function ensure() {
-    if (sock) return;
-    if (!opening) opening = (async () => {
-      sock = await WsBridge.open(TV_WS, TV_HEAD, onMsg, () => { sock = null; opening = null; added.clear(); });
-      sock.send(tvFrame({ m: 'set_auth_token', p: ['unauthorized_user_token'] }));
-      sock.send(tvFrame({ m: 'quote_create_session', p: [qs] }));
-      sock.send(tvFrame({ m: 'quote_set_fields', p: [qs, 'lp', 'chp'] }));
-    })().catch(e => { opening = null; throw e; });
-    await opening;
+    if (!joined) joined = (async () => {
+      await TvMux.join(qs, { onMsg, onClose: () => { joined = null; added.clear(); } });
+      TvMux.send('quote_create_session', [qs]);
+      TvMux.send('quote_set_fields', [qs, 'lp', 'chp']);
+    })().catch(e => { joined = null; throw e; });
+    await joined;
   }
   async function quote(code) {
     await ensure();
-    if (!added.has(code)) { added.add(code); sock.send(tvFrame({ m: 'quote_add_symbols', p: [qs, code] })); }
+    if (!added.has(code)) { added.add(code); TvMux.send('quote_add_symbols', [qs, code]); }
     for (let i = 0; i < 30; i++) {
       const o = cache.get(code);
       if (o && o.price != null) return o;
@@ -405,26 +439,29 @@ for (const s of [tvSrc, ...CRYPTO_SOURCES, yahooSrc, vndSrc]) SOURCES[s.key] = s
 const srcLabel = key => (SOURCES[key] ? SOURCES[key].label : key);
 
 // ---------- base sessions ----------
-function restBase(src, code, k) {
+// pace() -> ms between polls (CPU saver: by chart timeframe, slower when the window is not active)
+function restBase(src, code, k, pace) {
   let stopLive = null, timer = null, stopped = false;
   return {
     async initial() { return src.candles(code, k, null, false); },
     async older(before) { return src.candles(code, k, before, false); },
     start(onBars, onState) {
       if (src.live) { stopLive = src.live(code, k, onBars, onState); return; }
-      const every = (src.poll || 2000) * (isIntraday(k) ? 1 : 3);
+      const every = () => (pace ? pace() : (src.poll || 2000) * (isIntraday(k) ? 1 : 3));
       const tick = async () => {
         if (stopped) return;
-        try { const r = await src.candles(code, k, null, true); if (!stopped) { onBars(r.bars); onState('live', `Live (refresh ${every / 1000}s)`); } }
+        if (document.hidden) { timer = setTimeout(tick, 1000); return; }   // app hidden: no polling
+        const ms = every();
+        try { const r = await src.candles(code, k, null, true); if (!stopped) { onBars(r.bars); onState('live', `Live (refresh ${ms >= 1000 ? ms / 1000 + 's' : ms + 'ms'})`); } }
         catch (e) { if (!stopped) onState('err', 'Update failed: ' + e.message); }
-        if (!stopped) timer = setTimeout(tick, every);
+        if (!stopped) timer = setTimeout(tick, every());
       };
-      timer = setTimeout(tick, every);
+      timer = setTimeout(tick, every());
     },
     stop() { stopped = true; clearTimeout(timer); if (stopLive) stopLive(); },
   };
 }
-const openBase = (sym, k) => (sym.src === 'tv' ? tvBase(sym.code, k) : restBase(SOURCES[sym.src], sym.code, k));
+const openBase = (sym, k, pace) => (sym.src === 'tv' ? tvBase(sym.code, k) : restBase(SOURCES[sym.src], sym.code, k, pace));
 
 // Native timeframes to try for tf k, best first: k itself, then the largest that divides it.
 function basePlan(src, k) {
@@ -440,27 +477,38 @@ function basePlan(src, k) {
 
 // ---------- chart session (any tf, any source) ----------
 // bars out: intraday = UTC seconds; daily+ = trading date at 00:00 UTC.
-function ChartSession(sym, k) {
+function ChartSession(sym, k, pace) {
   const src = SOURCES[sym.src];
   if (!src) throw new Error('unknown source ' + sym.src);
   const daily = !isIntraday(k);
   let base = null, baseK = null, raw = [], off = 0, more = false, info = null;
+  const conv = t => (daily ? tradingDate(t, off) : t);
+  const native = () => baseK === k && !daily;
   const out = () => {
-    let b = raw;
-    if (daily) b = b.map(x => Object.assign({}, x, { time: tradingDate(x.time, off) }));
-    return baseK === k && !daily ? b : aggregate(b, k);
+    if (native()) return raw.slice();
+    return aggregate(daily ? raw.map(x => Object.assign({}, x, { time: conv(x.time) })) : raw, k);
   };
-  const merge = bars => { raw = cleanBars(raw.concat(bars)); };
+  // new bars are nearly always at the end: no full re-sort per tick
+  function mergeTail(bars) {
+    for (const b of bars) {
+      let i = raw.length - 1;
+      if (i < 0 || raw[i].time < b.time) { raw.push(b); continue; }
+      while (i >= 0 && raw[i].time > b.time) i--;
+      if (i >= 0 && raw[i].time === b.time) raw[i] = b; else raw.splice(i + 1, 0, b);
+    }
+  }
   return {
     get info() { return info; },
     get offset() { return off; },
     get baseTf() { return baseK; },
+    get more() { return more; },
+    current: out,
     async initial() {
       const plan = basePlan(src, k);
       if (!plan.length) throw new Error(`${src.label} has no data for ${k}`);
       let lastErr = null;
       for (const b of plan) {
-        const s = openBase(sym, b);
+        const s = openBase(sym, b, pace);
         try {
           const r = await s.initial();
           base = s; baseK = b; off = r.off || 0; more = !!r.more; info = r.info || null;
@@ -471,7 +519,6 @@ function ChartSession(sym, k) {
       }
       throw lastErr;
     },
-    get more() { return more; },
     async older() {
       if (!more || !raw.length) return null;
       const first = raw[0].time;
@@ -482,21 +529,75 @@ function ChartSession(sym, k) {
       raw = add.concat(raw);
       return out();
     },
-    // onBar(bar) for each changed output bar
+    // onBar(bar) for each changed output bar, oldest first
     start(onBar, onState) {
       base.start(bars => {
-        if (!bars || !bars.length) return;
-        const lastBefore = raw.length ? raw[raw.length - 1].time : 0;
-        merge(bars.filter(b => b.time >= lastBefore - tfSec(baseK) * 5));
-        const o = out();
-        const minT = Math.min(...bars.map(b => (daily ? tradingDate(b.time, off) : b.time)));
-        const from = bucketStart(minT, k);
-        for (let i = Math.max(0, o.length - 6); i < o.length; i++) if (o[i].time >= from) onBar(o[i]);
+        if (!bars || !bars.length || !raw.length) return;
+        const lastBefore = raw[raw.length - 1].time;
+        const add = cleanBars(bars).filter(b => b.time >= lastBefore - tfSec(baseK) * 5);
+        if (!add.length) return;
+        mergeTail(add);
+        if (native()) {
+          let i = raw.length - 1;
+          while (i > 0 && raw[i - 1].time >= add[0].time) i--;
+          for (; i < raw.length; i++) onBar(Object.assign({}, raw[i]));
+          return;
+        }
+        // rebuild only the buckets that changed
+        const from = bucketStart(conv(add[0].time), k);
+        let i = raw.length - 1;
+        while (i > 0 && conv(raw[i - 1].time) >= from) i--;
+        const tail = raw.slice(i).map(x => Object.assign({}, x, { time: conv(x.time) }));
+        for (const b of aggregate(tail, k)) if (b.time >= from) onBar(b);
       }, onState);
     },
     stop() { if (base) base.stop(); },
   };
 }
+
+// Charts showing the same feed + timeframe share one session (one connection).
+const SessionPool = (() => {
+  const map = new Map();
+  function get(sym, k, isActive) {
+    const key = sym.id + '|' + k;
+    let e = map.get(key);
+    if (!e) {
+      e = { key, refs: 0, actives: new Set(), bars: new Set(), states: new Set(), last: null, olderP: null };
+      const src = SOURCES[sym.src];
+      e.session = ChartSession(sym, k, () => Perf.pollMs(k, [...e.actives].some(f => f()), src || {}));
+      e.ready = e.session.initial().then(() => {
+        e.session.start(b => e.bars.forEach(f => f(b)), (kind, t) => { e.last = [kind, t]; e.states.forEach(f => f(kind, t)); });
+      });
+      e.ready.catch(() => { if (map.get(key) === e) map.delete(key); });
+      map.set(key, e);
+    }
+    e.refs++;
+    e.actives.add(isActive);
+    let released = false, onB = null, onS = null;
+    return {
+      async initial() { await e.ready; return e.session.current(); },
+      get info() { return e.session.info; },
+      get baseTf() { return e.session.baseTf; },
+      get more() { return e.session.more; },
+      async older() {
+        if (!e.olderP) e.olderP = e.session.older().finally(() => { e.olderP = null; });
+        return e.olderP;
+      },
+      start(onBar, onState) {
+        onB = onBar; onS = onState;
+        e.bars.add(onB); e.states.add(onS);
+        if (e.last) onS(e.last[0], e.last[1]);
+      },
+      stop() {
+        if (released) return;
+        released = true;
+        e.bars.delete(onB); e.states.delete(onS); e.actives.delete(isActive);
+        if (--e.refs <= 0) { e.session.stop(); if (map.get(key) === e) map.delete(key); }
+      },
+    };
+  }
+  return { get };
+})();
 
 // ---------- quote (side bar) ----------
 async function quoteOf(sym) {
