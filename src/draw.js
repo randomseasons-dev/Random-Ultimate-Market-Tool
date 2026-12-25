@@ -40,8 +40,6 @@ const Draw = (() => {
   const tdef = k => ALL.find(t => t.k === k);
   const PALETTE = ['#f5c542', '#ff9800', '#ef5350', '#e91e63', '#ab47bc', '#7e57c2', '#5b8cff', '#2196f3', '#00bcd4', '#26a69a', '#66bb6a', '#cddc39', '#ffffff', '#b0bec5', '#78909c', '#000000'];
   const FIB = [0, 0.236, 0.382, 0.5, 0.618, 0.786, 1];
-  const HIT = 6;
-  const INFO_TYPES = ['trend', 'ray', 'arrow'];
 
   // ---------- shared state (tool bar) ----------
   let bar = null, stylePop = null, shapePop = null, cfgPop = null;
@@ -80,7 +78,7 @@ const Draw = (() => {
     wrap.appendChild(props);
 
     let symId = null, list = [], sel = null, creating = null, drag = null, ghost = null, hover = null, measure = null;
-    let dirty = true, lastSig = '', over = false;
+    let settle = 0, dirty = true, lastSig = '', over = false, fat = 0, tapped = null, tookLast = false;   // fat: extra reach for fingers
 
     // ----- coordinates -----
     function timeToLogical(t) {
@@ -260,7 +258,7 @@ const Draw = (() => {
       if (d === sel || (creating && creating.d === d)) {
         const bg = getBg();
         for (const p of handles(d, P)) {
-          ctx.beginPath(); ctx.arc(p.x, p.y, 4.5, 0, Math.PI * 2);
+          ctx.beginPath(); ctx.arc(p.x, p.y, IS_ANDROID ? 8 : 4.5, 0, Math.PI * 2);
           ctx.fillStyle = bg === 'transparent' ? '#111' : bg; ctx.fill(); ctx.lineWidth = 2; ctx.strokeStyle = d.color; ctx.stroke();
         }
       }
@@ -282,29 +280,71 @@ const Draw = (() => {
       ctx.font = '11px Segoe UI, sans-serif';
       tag(fmtP(p), W - ctx.measureText(fmtP(p)).width - 10, y, color);
     }
+    function fmtT(t, full) {
+      const intra = getTfSec() < 86400;
+      const d = new Date((t + (intra ? -new Date().getTimezoneOffset() * 60 : 0)) * 1000);
+      return intra ? d.toISOString().slice(full ? 0 : 5, 16).replace('T', ' ') : d.toISOString().slice(0, 10);
+    }
     function timeTag(t, x, color, H) {
-      const d = new Date((t + (getTfSec() < 86400 ? -new Date().getTimezoneOffset() * 60 : 0)) * 1000);
-      const s = getTfSec() < 86400 ? d.toISOString().slice(5, 16).replace('T', ' ') : d.toISOString().slice(0, 10);
+      const s = fmtT(t);
       ctx.font = '11px Segoe UI, sans-serif';
       tag(s, x - (ctx.measureText(s).width + 8) / 2, H - 10, color);
     }
-    // bars and price change between two points (trend line hover, measuring)
+    // bars and price change between two points (hover, measuring)
     function spanText(a, b) {
       const la = timeToLogical(a.t), lb = timeToLogical(b.t);
       const n = la == null || lb == null ? 0 : Math.round(lb - la);
       const dp = b.p - a.p, pc = a.p ? dp / a.p * 100 : 0;
       return `${dp >= 0 ? '▲' : '▼'} ${dp >= 0 ? '+' : ''}${fmtP(dp)} (${fmtPct(pc)}) · ${Math.abs(n)} bar${Math.abs(n) === 1 ? '' : 's'}${n < 0 ? ' back' : ''}`;
     }
+    const barsBetween = (a, b) => { const x = timeToLogical(a.t), y = timeToLogical(b.t); return x == null || y == null ? 0 : Math.abs(Math.round(y - x)); };
+    const nBars = n => `${n} bar${n === 1 ? '' : 's'}`;
+    // what a drawing is about, one line per fact; h = the point under the mouse (-1 = none)
+    function infoLines(d, h) {
+      const P = d.pts, a = P[0], b = P[1], T = tdef(d.type), out = [];
+      const name = T.n.split(':')[0].replace(' (infinite line)', '');
+      switch (d.type) {
+        case 'trend': case 'ray': case 'arrow': out.push(spanText(a, b)); break;
+        case 'rect': {
+          const hi = Math.max(a.p, b.p), lo = Math.min(a.p, b.p);
+          out.push(`High ${fmtP(hi)}   Low ${fmtP(lo)}`, `Range ${fmtP(hi - lo)} (${fmtPct(lo ? (hi - lo) / lo * 100 : 0, false)}) · ${nBars(barsBetween(a, b))}`);
+          break;
+        }
+        case 'channel': {
+          out.push(spanText(a, b));
+          if (P.length > 2) {
+            // channel width in price: third point against the first line, at the same bar
+            const la = timeToLogical(a.t), lb = timeToLogical(b.t), lc = timeToLogical(P[2].t);
+            const on = lb === la ? a.p : a.p + (b.p - a.p) * (lc - la) / (lb - la), w = Math.abs(P[2].p - on);
+            out.push(`Channel width ${fmtP(w)} (${fmtPct(on ? w / on * 100 : 0, false)})`);
+          }
+          break;
+        }
+        case 'fib': {
+          const hi = Math.max(a.p, b.p), lo = Math.min(a.p, b.p);
+          out.push(`Range ${fmtP(lo)} – ${fmtP(hi)}`, spanText(a, b));
+          break;
+        }
+        case 'hline': out.push(`Price ${fmtP(a.p)}`); break;
+        case 'vline': out.push(fmtT(a.t, true)); break;
+        default: out.push(name, `${fmtP(a.p)} · ${fmtT(a.t, true)}`);
+      }
+      if (h >= 0 && P[h] && P.length > 1) out.push(`Point ${h + 1}: ${fmtP(P[h].p)} · ${fmtT(P[h].t, true)}`);
+      return out;
+    }
     function infoBox(text, x, y, color) {
+      const lines = [].concat(text);
       ctx.font = '12px Segoe UI, sans-serif';
-      const w = ctx.measureText(text).width + 14, h = 22;
+      const w = Math.max(...lines.map(l => ctx.measureText(l).width)) + 16, h = lines.length * 16 + 8;
       let bx = x + 14, by = y + 14;
+      if (fat) { bx = x - w / 2; by = y - h - 46; if (by < 4) by = y + 40; }      // clear of the finger
       if (bx + w > paneW() - 4) bx = x - w - 14;
       if (by + h > paneH() - 4) by = y - h - 14;
       bx = Math.max(4, Math.min(bx, paneW() - w - 4)); by = Math.max(4, by);
-      ctx.fillStyle = 'rgba(20,24,32,.92)'; ctx.strokeStyle = color; ctx.lineWidth = 1; ctx.setLineDash([]);
-      ctx.beginPath(); ctx.rect(bx, by, w, h); ctx.fill(); ctx.stroke();
-      ctx.fillStyle = '#e8edf3'; ctx.textBaseline = 'middle'; ctx.fillText(text, bx + 7, by + h / 2 + 0.5); ctx.textBaseline = 'alphabetic';
+      ctx.fillStyle = 'rgba(20,24,32,.94)'; ctx.strokeStyle = color; ctx.lineWidth = 1; ctx.setLineDash([]);
+      ctx.beginPath(); if (ctx.roundRect) ctx.roundRect(bx, by, w, h, 6); else ctx.rect(bx, by, w, h); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = '#e8edf3'; ctx.textBaseline = 'middle';
+      lines.forEach((l, i) => ctx.fillText(l, bx + 8, by + 12.5 + i * 16)); ctx.textBaseline = 'alphabetic';
     }
     function render() {
       const W = paneW(), H = paneH();
@@ -317,12 +357,11 @@ const Draw = (() => {
         if (ghost.dot) { const p = toXY(ghost.pt); if (p) { ctx.fillStyle = defColor; ctx.beginPath(); ctx.arc(p.x, p.y, 3.5, 0, Math.PI * 2); ctx.fill(); } }
         else drawOne(ghost.d, W, H, true);
       }
-      // trend line info: while hovering, dragging or drawing it
-      const infoD = creating && INFO_TYPES.includes(creating.d.type) ? creating.d
-        : drag && INFO_TYPES.includes(drag.d.type) ? drag.d : hover && INFO_TYPES.includes(hover.d.type) ? hover.d : null;
-      if (infoD && infoD.pts.length > 1) {
-        const at = hover && hover.d === infoD && !drag && !creating ? hover.m : toXY(infoD.pts[1]);
-        if (at) infoBox(spanText(infoD.pts[0], infoD.pts[1]), at.x, at.y, infoD.color);
+      // info box: while hovering, dragging or drawing
+      const info = creating ? { d: creating.d, h: -1 } : drag ? { d: drag.d, h: drag.h } : hover;
+      if (info && (creating || drag || list.includes(info.d))) {
+        const at = info.m || toXY(info.d.pts[info.h >= 0 ? info.h : info.d.pts.length - 1]);
+        if (at) infoBox(infoLines(info.d, info.h), at.x, at.y, info.d.color);
       }
       if (measure && measure.b) {
         const A = toXY(measure.a), B = toXY(measure.b);
@@ -338,7 +377,9 @@ const Draw = (() => {
     }
     // called by the shared animation loop; returns true while it needs more frames
     function tick() {
-      const live = over || drag || creating || measure;
+      // settle: the chart applies range changes on its own next draw, follow it for a few frames
+      const live = over || drag || creating || measure || settle > 0;
+      if (settle > 0) settle--;
       if (!dirty && !live) return false;
       if (getMain() && getBars().length) {
         const r = chart.timeScale().getVisibleLogicalRange();
@@ -357,14 +398,14 @@ const Draw = (() => {
       return Math.hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy));
     }
     function hit(x, y) {
-      const m = { x, y }, W = paneW(), H = paneH();
+      const m = { x, y }, W = paneW(), H = paneH(), HIT = 6 + fat;
       // handles of the selected drawing first, so its points can always be grabbed again
       const order = sel && list.includes(sel) ? [sel].concat(list.slice().reverse().filter(d => d !== sel)) : list.slice().reverse();
       for (const d of order) {
         const P = geom(d);
         if (!P) continue;
         const hs = handles(d, P);
-        for (let j = 0; j < hs.length; j++) if (Math.hypot(hs[j].x - x, hs[j].y - y) <= HIT + 3) return { d, h: d.type === 'hline' || d.type === 'vline' ? -1 : j };
+        for (let j = 0; j < hs.length; j++) if (Math.hypot(hs[j].x - x, hs[j].y - y) <= HIT + 3 && (!fat || d === sel)) return { d, h: d.type === 'hline' || d.type === 'vline' ? -1 : j };
       }
       for (const d of order) {
         const P = geom(d);
@@ -404,6 +445,7 @@ const Draw = (() => {
     const save = () => { if (symId) store.set('draw.' + symId, list); };
     function select(d) {
       if (d) for (const L of layers) if (L !== api) L._deselect();
+      if (!d) hover = null;
       sel = d; dirty = true; kick(); showProps();
     }
     function remove(d) {
@@ -466,6 +508,8 @@ const Draw = (() => {
     function onDown(e) {
       // returns true when the drawing layer takes the press (the chart must not pan)
       if (e.button !== 0 || hidden) return false;
+      const touch = e.pointerType === 'touch';
+      fat = touch ? 10 : 0; tapped = null;
       const m = local(e);
       if (!inPane(m) || !getBars().length || !getMain()) return false;
       const t = curTool();
@@ -485,12 +529,15 @@ const Draw = (() => {
           if (T.pts === 1) {
             if (t === 'text') d.text = 'Text';
             list.push(d); save(); setTool('cursor'); select(d);
-            if (t === 'text') editText(d);
+            if (t === 'text') { if (touch) tapped = { edit: d, m }; else editText(d); }
             return true;
           }
           d.pts.push(Object.assign({}, pt));
-          creating = { d, n: T.pts, start: m, step: 1 };
+          creating = { d, n: T.pts, start: m, step: 1, touch, fresh: true };
           busyLayer = api;
+        } else if (creating.touch) {
+          // finger: this press sets the next point, it can still be dragged until it lifts
+          creating.start = m; creating.d.pts[creating.d.pts.length - 1] = pt;
         } else {
           creating.step++;
           if (creating.step < creating.n) creating.d.pts.push(Object.assign({}, pt));
@@ -500,9 +547,12 @@ const Draw = (() => {
         return true;
       }
       const h = hit(m.x, m.y);
+      // finger: the first tap selects (decided when it lifts, so panning over a drawing still
+      // works); a selected drawing can then be moved
+      if (touch && (!h || h.d !== sel)) { tapped = { d: h && h.d, m, t: Date.now() }; if (hover) { hover = null; dirty = true; kick(); } return false; }
       if (h) {
         select(h.d);
-        drag = { d: h.d, h: h.h, start: m, orig: h.d.pts.map(p => Object.assign({}, p)), origXY: h.d.pts.map(toXY), moved: false };
+        drag = { d: h.d, h: h.h, start: m, touch, orig: h.d.pts.map(p => Object.assign({}, p)), origXY: h.d.pts.map(toXY), moved: false };
         busyLayer = api; hover = null;
         try { wrap.setPointerCapture(e.pointerId); } catch (x) { }
         kick();
@@ -526,7 +576,8 @@ const Draw = (() => {
       }
       if (drag) {
         const dx = m.x - drag.start.x, dy = m.y - drag.start.y;
-        if (Math.abs(dx) + Math.abs(dy) > 2) drag.moved = true;
+        if (Math.abs(dx) + Math.abs(dy) > (drag.touch ? 8 : 2)) drag.moved = true;
+        if (!drag.moved) return;
         const d = drag.d;
         if (drag.h >= 0) {
           const pt = fromXY(m.x, m.y);
@@ -537,6 +588,7 @@ const Draw = (() => {
         dirty = true;
         return;
       }
+      if (e.pointerType === 'touch') return;          // no hovering with a finger
       if (hidden || !inPane(m) || !getBars().length) { if (ghost || hover) { ghost = null; hover = null; dirty = true; } wrap.style.cursor = ''; return; }
       const t = curTool();
       if (t !== 'cursor' && t !== 'measure') {
@@ -553,8 +605,8 @@ const Draw = (() => {
       }
       if (t === 'measure') { wrap.style.cursor = 'crosshair'; return; }
       const h = hit(m.x, m.y);
-      const nh = h ? { d: h.d, m } : null;
-      if ((hover && hover.d) !== (nh && nh.d) || (nh && INFO_TYPES.includes(nh.d.type))) dirty = true;
+      const nh = h ? { d: h.d, m, h: h.h } : null;
+      if (hover || nh) dirty = true;
       hover = nh;
       wrap.style.cursor = h ? (h.h >= 0 ? 'grab' : 'move') : '';
     }
@@ -563,11 +615,23 @@ const Draw = (() => {
       if (creating) {
         // press-drag-release also works for 2-point tools
         const m = local(e);
+        if (creating.touch) {
+          const far = Math.hypot(m.x - creating.start.x, m.y - creating.start.y) > 10;
+          const first = creating.fresh; creating.fresh = false;
+          if (first && !far) return;                    // a tap: only the first point is set
+          creating.step++;
+          if (creating.step < creating.n) creating.d.pts.push(Object.assign({}, creating.d.pts[creating.d.pts.length - 1]));
+          else finishCreate();
+          dirty = true; kick();
+          return;
+        }
         if (creating.step === 1 && creating.n === 2 && Math.hypot(m.x - creating.start.x, m.y - creating.start.y) > 8) finishCreate();
         return;
       }
       if (drag) {
         if (drag.moved) save();
+        else if (drag.touch && drag.h < 0) select(null);      // tap on the selected drawing: let it go
+        if (drag.touch) hover = sel ? { d: drag.d, h: drag.h } : null;
         try { wrap.releasePointerCapture(e.pointerId); } catch (x) { }
         drag = null; busyLayer = null; dirty = true; kick();
       }
@@ -575,17 +639,33 @@ const Draw = (() => {
 
     // capture phase: decide before the chart sees the press
     let took = false;
+    const ui = e => e.target.closest('button, input, select, .drawprops');     // star, properties bar
     wrap.addEventListener('pointerdown', e => {
-      took = onDown(e);
+      if (ui(e)) { took = false; return; }
+      if (!e.isPrimary) { if (took) e.stopPropagation(); tapped = null; return; }
+      took = tookLast = onDown(e);
       if (took) { e.stopPropagation(); e.preventDefault(); }
     }, true);
     for (const ev of ['mousedown', 'mouseup', 'click']) wrap.addEventListener(ev, e => { if (took) { e.stopPropagation(); if (ev === 'mousedown') e.preventDefault(); } }, true);
+    for (const ev of ['touchstart', 'touchmove', 'touchend', 'touchcancel']) wrap.addEventListener(ev, e => {
+      if (took && !ui(e)) { e.stopPropagation(); if (e.cancelable) e.preventDefault(); }
+    }, { capture: true, passive: false });
+    // finger lifted without moving: select the drawing under it and show its info
+    wrap.addEventListener('pointerup', e => {
+      const t = tapped; tapped = null;
+      if (!t || !e.isPrimary) return;
+      const m = local(e);
+      if (t.edit) return editText(t.edit);
+      if (Math.hypot(m.x - t.m.x, m.y - t.m.y) > 10 || Date.now() - t.t > 300) return;
+      if (t.d) { select(t.d); hover = { d: t.d, m, h: -1 }; tookLast = true; dirty = true; kick(); }
+      else if (sel || hover) { select(null); hover = null; tookLast = true; }
+    });
     wrap.addEventListener('dblclick', e => {
       const m = local(e), h = hit(m.x, m.y);
       if (h && h.d.type === 'text') { e.stopPropagation(); editText(h.d); }
     }, true);
     wrap.addEventListener('pointerenter', () => { over = true; kick(); });
-    wrap.addEventListener('pointerleave', () => { over = false; if (ghost || hover) { ghost = null; hover = null; dirty = true; kick(); } });
+    wrap.addEventListener('pointerleave', e => { over = false; if (e.pointerType === 'touch') return; if (ghost || hover) { ghost = null; hover = null; dirty = true; kick(); } });
     wrap.addEventListener('pointermove', e => { if (!busyLayer) { onMove(e); if (dirty) kick(); } });
 
     const api = {
@@ -594,7 +674,7 @@ const Draw = (() => {
         list = store.get('draw.' + id, []).filter(d => d && Array.isArray(d.pts) && d.pts.length && tdef(d.type));
         select(null); dirty = true; kick();
       },
-      refresh() { dirty = true; kick(); },
+      refresh() { dirty = true; settle = 4; kick(); },
       destroy() {
         ro.disconnect(); canvas.remove(); props.remove();
         const i = layers.indexOf(api); if (i >= 0) layers.splice(i, 1);
@@ -602,6 +682,8 @@ const Draw = (() => {
         if (busyLayer === api) busyLayer = null;
       },
       // used by the tool bar
+      busy: () => !!(drag || creating || measure),
+      tookTap: () => tookLast,
       _tick: tick,
       _move: onMove, _up: onUp,
       _deselect() { if (sel) { sel = null; showProps(); dirty = true; kick(); } },
@@ -639,11 +721,20 @@ const Draw = (() => {
     b.innerHTML = `<span class="sw" style="background:${defColor}"></span>` +
       `<svg viewBox="0 0 20 8" class="lw"><line x1="1" y1="4" x2="19" y2="4" style="stroke:${defColor};stroke-width:${Math.min(defWidth, 5)}px;${da ? `stroke-dasharray:${da};` : ''}stroke-linecap:butt"/></svg>`;
   }
-  function closePops(except) { for (const p of [stylePop, shapePop, cfgPop]) if (p && p !== except) p.classList.add('hidden'); }
+  function closePops(except) {
+    let any = false;
+    for (const p of [stylePop, shapePop, cfgPop]) if (p && p !== except && !p.classList.contains('hidden')) { p.classList.add('hidden'); any = true; }
+    return any;
+  }
   function placePop(pop, btn) {
     const r = btn.getBoundingClientRect();
+    if (IS_PHONE && !document.body.classList.contains('land')) {                       // the bar lies along the bottom: open above it
+      pop.style.left = Math.max(8, Math.min(r.left, window.innerWidth - pop.offsetWidth - 8)) + 'px';
+      pop.style.top = Math.max(8, bar.getBoundingClientRect().top - pop.offsetHeight - 6) + 'px';
+      return;
+    }
     pop.style.left = (r.right + 6) + 'px';
-    pop.style.top = Math.max(50, Math.min(r.top, window.innerHeight - pop.offsetHeight - 8)) + 'px';
+    pop.style.top = Math.max(IS_PHONE ? 6 : 50, Math.min(r.top, window.innerHeight - pop.offsetHeight - 8)) + 'px';
   }
   function toggle(pop, btn, fill) {
     const show = pop.classList.contains('hidden');
@@ -728,8 +819,8 @@ const Draw = (() => {
       shownTools = TOOLS.map(t => t.k); store.set('drawTools', shownTools); renderBar(); fillCfgPop();
     });
     document.addEventListener('pointerdown', () => closePops());
-    window.addEventListener('pointermove', e => { if (busyLayer) busyLayer._move(e); });
-    window.addEventListener('pointerup', e => { if (busyLayer) busyLayer._up(e); });
+    window.addEventListener('pointermove', e => { if (busyLayer && e.isPrimary) busyLayer._move(e); });
+    window.addEventListener('pointerup', e => { if (busyLayer && e.isPrimary) busyLayer._up(e); });
     window.addEventListener('pointercancel', e => { if (busyLayer) busyLayer._up(e); });
     document.addEventListener('keydown', e => {
       if (!document.getElementById('page-watch').classList.contains('active')) return;
@@ -739,5 +830,12 @@ const Draw = (() => {
     });
   }
   function setActive(L) { active = L; }
-  return { init, layer, setActive };
+  // Back button (Android): close a popup, else drop the tool, else deselect
+  function back() {
+    if (closePops()) return true;
+    if (tool !== 'cursor') { setTool('cursor'); return true; }
+    if (active && active._sel()) { active._deselect(); return true; }
+    return false;
+  }
+  return { init, layer, setActive, back, idle: () => setTool('cursor') };
 })();

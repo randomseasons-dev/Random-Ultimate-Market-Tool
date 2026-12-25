@@ -29,7 +29,8 @@ const CHART_SCHEMES = [
   scheme('blue', 'Blue / Orange', { bg: '#0e1621', grid: '#18222f', text: '#a9b7c6', border: '#263445', up: '#2196f3', down: '#ff9800', line: '#2196f3' }),
   scheme('clear', 'See-through (app background)', { bg: 'transparent', grid: 'rgba(128,128,128,.14)', text: '', border: 'rgba(128,128,128,.3)', line: '#5b8cff' }),
 ];
-const chartScheme = k => CHART_SCHEMES.find(s => s.k === k) || CHART_SCHEMES[0];
+CHART_SCHEMES.unshift({ k: 'auto', n: 'Follow app theme' });      // colours come from the app theme
+const chartScheme = k => (k === 'auto' ? Theme.autoScheme() : CHART_SCHEMES.find(s => s.k === k) || CHART_SCHEMES[1]);
 
 // ---------- app theme ----------
 const APP_THEMES = [
@@ -75,7 +76,20 @@ const Theme = (() => {
       default: return a;
     }
   }
+  // colour between a and b (0 = a, 1 = b)
+  function mix(a, b, k) {
+    const f = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16)), x = f(a), y = f(b);
+    return '#' + x.map((v, i) => Math.round(v + (y[i] - v) * k).toString(16).padStart(2, '0')).join('');
+  }
+  let auto = null;
+  function autoScheme() {
+    if (auto) return auto;
+    const v = preset(t.preset).v, bg = t.c1;
+    return (auto = scheme('auto', 'Follow app theme', { bg, grid: mix(bg, v.accent2, 0.1), text: mix(v.muted, v.text, 0.5), border: mix(bg, v.accent2, 0.3), line: v.accent2,
+      up: lumOf(bg) > 0.5 ? '#089981' : '#26a69a', down: lumOf(bg) > 0.5 ? '#f23645' : '#ef5350' }));
+  }
   function apply() {
+    auto = null;
     const p = preset(t.preset), r = document.documentElement.style;
     for (const [k, v] of Object.entries(p.v)) r.setProperty('--' + k, v);
     const op = 1 - t.see;
@@ -83,6 +97,16 @@ const Theme = (() => {
     r.setProperty('--panel2', rgba(p.v.panel2, Math.min(1, op + 0.15)));
     r.setProperty('--bg', t.c1);
     r.setProperty('--pop', p.v.panel2);
+    // box colours: the theme's own panels with a touch of its two accents
+    const v = p.v;
+    r.setProperty('--box', rgba(mix(v.panel, v.accent, 0.07), op));
+    r.setProperty('--boxline', mix(v.line, v.accent, 0.28));
+    r.setProperty('--head', `linear-gradient(100deg, ${rgba(mix(v.panel2, v.accent, 0.34), Math.min(1, op + 0.2))}, ${rgba(mix(v.panel2, v.accent2, 0.1), Math.min(1, op + 0.2))})`);
+    r.setProperty('--headtext', mix(v.text, v.accent2, 0.25));
+    r.setProperty('--strip', `linear-gradient(90deg, ${rgba(mix(v.panel, v.accent, 0.13), op)}, ${rgba(v.panel, op)} 45%, ${rgba(mix(v.panel, v.accent2, 0.1), op)})`);
+    r.setProperty('--soft', rgba(v.accent, 0.18));
+    r.setProperty('--onaccent', lumOf(v.accent) > 0.55 ? '#111111' : '#ffffff');
+    try { if (window.RUMTAndroid) window.RUMTAndroid.bars(mix(v.panel, v.accent, 0.1), lumOf(v.panel) > 0.5); } catch (e) { }
     document.body.style.background = background(t);
     document.body.style.backgroundAttachment = 'fixed';
     document.body.classList.toggle('light', lumOf(p.v.bg) > 0.5);
@@ -105,7 +129,7 @@ const Theme = (() => {
       `<div class="pop-foot"><button class="lnk" data-act="reset">Reset this theme</button></div>` +
       `<div class="pop-head">Performance</div>` +
       `<label class="row chkrow"><input type="checkbox" data-f="saver" ${Perf.saver ? 'checked' : ''}> CPU saver</label>` +
-      `<div class="note">Charts refresh every 1 s on 1m, 5 s on 2m–15m, 10 s on 30m–4h and 60 s on 1D and longer; windows you are not using at half that speed; nothing while the app is minimised. Off = every price change is drawn at once (more CPU and battery).</div>`;
+      `<div class="note">Charts refresh every 1 s on 1m, 5 s on 2m–15m, 10 s on 30m–4h and 60 s on 1D and longer; windows you are not using at half that speed; nothing while the app is ${IS_ANDROID ? 'off the screen' : 'minimised'}. Off = every price change is drawn at once (more CPU and battery).</div>`;
   }
   function init() {
     t = Object.assign(fromPreset('midnight'), store.get('theme', {}));
@@ -141,5 +165,46 @@ const Theme = (() => {
     document.addEventListener('pointerdown', () => pop.classList.add('hidden'));
   }
   const textColor = () => getComputedStyle(document.documentElement).getPropertyValue('--text').trim() || '#d6dde6';
-  return { init, textColor };
+  const close = () => { const was = !!pop && !pop.classList.contains('hidden'); if (was) pop.classList.add('hidden'); return was; };
+  return { init, textColor, autoScheme, close };
+})();
+
+// Android's web view has no colour dialog: a small one of our own (three sliders).
+if (IS_ANDROID) (() => {
+  const toHsl = hex => {
+    const [r, g, b] = [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16) / 255);
+    const mx = Math.max(r, g, b), mn = Math.min(r, g, b), l = (mx + mn) / 2, d = mx - mn;
+    if (!d) return [0, 0, Math.round(l * 100)];
+    const s = d / (1 - Math.abs(2 * l - 1));
+    const h = mx === r ? ((g - b) / d + 6) % 6 : mx === g ? (b - r) / d + 2 : (r - g) / d + 4;
+    return [Math.round(h * 60), Math.round(s * 100), Math.round(l * 100)];
+  };
+  const toHex = (h, s, l) => {
+    s /= 100; l /= 100;
+    const f = n => { const k = (n + h / 30) % 12; return Math.round(255 * (l - s * Math.min(l, 1 - l) * Math.max(-1, Math.min(k - 3, 9 - k, 1)))).toString(16).padStart(2, '0'); };
+    return '#' + f(0) + f(8) + f(4);
+  };
+  const box = document.createElement('div');
+  box.className = 'colpick hidden';
+  box.innerHTML = '<div class="cpcard"><div class="pop-head">Pick a colour</div><div class="cpnow"></div>' +
+    ['Hue', 'Colour', 'Light'].map((n, i) => `<label class="row">${n} <input type="range" min="0" max="${i ? 100 : 359}" data-i="${i}"></label>`).join('') +
+    '<button class="btn">Done</button></div>';
+  document.body.appendChild(box);
+  let target = null, v = [0, 0, 0];
+  const show = () => { box.querySelector('.cpnow').style.background = toHex(...v); };
+  const close = () => { box.classList.add('hidden'); target = null; };
+  document.addEventListener('click', e => {
+    if (e.target.type !== 'color') return;
+    e.preventDefault(); e.stopPropagation();
+    target = e.target; v = toHsl(target.value);
+    box.querySelectorAll('input').forEach((n, i) => { n.value = v[i]; });
+    show(); box.classList.remove('hidden');
+  }, true);
+  box.addEventListener('pointerdown', e => e.stopPropagation());
+  box.addEventListener('input', e => {
+    v[+e.target.dataset.i] = +e.target.value; show();
+    if (target) { target.value = toHex(...v); target.dispatchEvent(new Event('input', { bubbles: true })); }
+  });
+  box.addEventListener('click', e => { e.stopPropagation(); if (e.target === box || e.target.className === 'btn') close(); });
+  window.ColourPick = { close() { const was = !box.classList.contains('hidden'); close(); return was; } };
 })();

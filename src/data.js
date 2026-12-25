@@ -3,6 +3,11 @@
 'use strict';
 
 const TAURI = window.__TAURI__;
+// Android app: phone layout and touch gestures. Tablets keep the wide layout, with touch.
+const IS_ANDROID = /Android/i.test(navigator.userAgent);
+const IS_PHONE = IS_ANDROID && Math.min(screen.width, screen.height) < 600;
+document.body.classList.toggle('touch', IS_ANDROID);
+document.body.classList.toggle('phone', IS_PHONE);
 
 // localStorage with safe fallbacks
 const store = {
@@ -43,7 +48,7 @@ const WsBridge = (() => {
     return ready;
   }
   async function open(url, headers, onMsg, onClose) {
-    if (!TAURI) throw new Error('needs the desktop app');
+    if (!TAURI) throw new Error('needs the installed app');
     await init();
     const id = await TAURI.core.invoke('ws_open', { url, headers });
     handlers.set(id, { onMsg, onClose });

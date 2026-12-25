@@ -150,7 +150,7 @@ const Market = (() => {
       rows = list.filter(r => !seen.has(r.s) && seen.add(r.s));
       if (selected) selected = rows.find(r => r.s === selected.s) || null;
       lastLoad = Date.now();
-      $('resultsInfo').textContent = `${rows.length} symbols · updated ${new Date().toLocaleTimeString()} · source: TradingView scanner`;
+      $('resultsInfo').textContent = `${rows.length} symbols · updated ${new Date().toLocaleTimeString()}${IS_PHONE ? '' : ' · source: TradingView scanner'}`;
       renderFilters(); renderTable();
     } catch (e) {
       if (my !== loadGen) return;
@@ -165,10 +165,10 @@ const Market = (() => {
     // sorted column first, then the other common values, then the unique criteria (price + change are fixed columns)
     const uniqKeys = [...new Set([sortKey].concat(g.common, g.unique))].filter(k => k !== 'price' && k !== 'change');
     $('resultsTitle').textContent = `${g.label} — sorted by ${C[sortKey].l} (high → low)`;
-    const head = `<tr><th>#</th><th class="l">Symbol</th><th class="l">Name</th>` +
+    const head = `<tr><th>#</th><th class="l sym">Symbol</th>${IS_PHONE ? '<th></th>' : ''}<th class="l">Name</th>` +
       `<th class="${sortKey === 'price' ? 'sorted' : ''}" data-k="price">Price</th><th class="${sortKey === 'change' ? 'sorted' : ''}" data-k="change">Change %</th>` +
       uniqKeys.map(k => `<th class="${k === sortKey ? 'sorted' : ''}" data-k="${k}" title="${esc(C[k].d)}">${esc(C[k].l)}</th>`).join('') +
-      `<th></th></tr>`;
+      (IS_PHONE ? '' : `<th></th>`) + `</tr>`;
     $('resultsTable').querySelector('thead').innerHTML = head;
     if (!rows.length) return;
     const tf = textFilter.toLowerCase();
@@ -179,7 +179,8 @@ const Market = (() => {
       if (na !== nb) return na ? 1 : -1;
       return na ? 0 : vb - va;
     });
-    const shown = list.slice(0, 500);
+    const shown = list.slice(0, IS_PHONE ? 200 : 500);
+    const viewCell = r => `<td><button class="btn small" data-view="${esc(r.s)}">View</button></td>`;
     const td = (k, r) => {
       const v = val(k, r);
       const signed = ['change', 'perfW', 'perfM', 'perfY', 'premkt', 'revg', 'volchg', 'changeAbs', 'rating'].includes(k);
@@ -188,11 +189,11 @@ const Market = (() => {
     };
     $('resultsTable').querySelector('tbody').innerHTML = shown.map((r, i) =>
       `<tr data-s="${esc(r.s)}" ${selected && selected.s === r.s ? 'style="outline:1px solid var(--accent)"' : ''}><td class="muted">${i + 1}</td>` +
-      `<td class="l sym">${esc(r.name)}</td><td class="l nm" title="${esc(r.description || '')}">${esc(r.description || '')}</td>` +
+      `<td class="l sym">${esc(r.name)}</td>${IS_PHONE ? viewCell(r) : ''}<td class="l nm" title="${esc(r.description || '')}">${esc(r.description || '')}</td>` +
       td('price', r) + td('change', r) +
       uniqKeys.map(k => td(k, r)).join('') +
-      `<td><button class="btn small" data-view="${esc(r.s)}">View</button></td></tr>`).join('') +
-      (list.length > shown.length ? `<tr><td class="loading" colspan="30">Showing top 500 of ${list.length}</td></tr>` : '');
+      (IS_PHONE ? '' : viewCell(r)) + `</tr>`).join('') +
+      (list.length > shown.length ? `<tr><td class="loading" colspan="30">Showing top ${shown.length} of ${list.length}</td></tr>` : '');
   }
 
   const tbl = $('resultsTable');
@@ -215,11 +216,18 @@ const Market = (() => {
     $('mkExpand').textContent = on ? '▼' : '▲';
     $('mkExpand').title = on ? 'Back to the normal view' : 'Show the symbol list full size';
   });
+  // phone: the filter columns slide up as a sheet
+  const sheet = on => { document.body.classList.toggle('sheet', on); };
+  $('mkSheet').addEventListener('click', () => sheet(true));
+  $('sheetDone').addEventListener('click', () => sheet(false));
+  $('sheetBack').addEventListener('click', () => sheet(false));
+  const closeSheet = () => { const was = document.body.classList.contains('sheet'); sheet(false); return was; };
   let ft = null;
   $('resultFilter').addEventListener('input', e => { clearTimeout(ft); ft = setTimeout(() => { textFilter = e.target.value.trim(); renderTable(); }, 150); });
 
   async function view(r) {
     const s = await chartSymFromScanner(r.s, r.name, r.description || r.name, G().group);
+    closeSheet();
     App.showTab('watch');
     Watch.open(s);
   }
@@ -232,6 +240,6 @@ const Market = (() => {
     if (!rows.length || Date.now() - lastLoad > 60000) load();
   }
   // auto-refresh every 60 s while this tab is open
-  setInterval(() => { if (document.getElementById('page-market').classList.contains('active')) load(); }, 60000);
-  return { init, onShow };
+  setInterval(() => { if (!document.hidden && document.getElementById('page-market').classList.contains('active')) load(); }, 60000);
+  return { init, onShow, closeSheet };
 })();

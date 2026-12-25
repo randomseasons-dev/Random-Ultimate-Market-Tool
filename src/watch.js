@@ -1,5 +1,5 @@
 // watch.js - Tab 1: Symbol Watch. 1-4 chart windows (resizable), one toolbar that works on the
-// highlighted window, shared bookmarks / recent list, search over every source.
+// highlighted window, shared Favorites / recent list, search over every source.
 'use strict';
 
 const DEFAULT_RECENT = [
@@ -37,14 +37,20 @@ function layoutIcon(t) {
 const Watch = (() => {
   const $ = id => document.getElementById(id);
   const el = {
-    root: $('panes'), input: $('symInput'), drop: $('symDrop'), star: $('starBtn'), tfBar: $('tfBar'), tfGear: $('tfGear'), tfPop: $('tfPop'),
+    side: $('side'), root: $('panes'), input: $('symInput'), drop: $('symDrop'), star: $('starBtn'), tfBar: $('tfBar'), tfGear: $('tfGear'), tfPop: $('tfPop'),
     chartBtn: $('chartBtn'), chartPop: $('chartPop'), fit: $('fitBtn'),
-    bmList: $('bmList'), recentList: $('recentList'),
+    favList: $('favList'), recentList: $('recentList'),
     winBtn: $('winBtn'), winPop: $('winPop'), eqBtn: $('eqBtn'), status: $('statusText'),
   };
 
   let recent = store.get('recent', DEFAULT_RECENT);
-  let bookmarks = store.get('bookmarks', []);
+  // Favorites: loose symbols + named lists; a symbol is in one place only.
+  // Versions up to 1.2 stored a flat list under 'bookmarks': it is taken over once.
+  let favs = store.get('favorites', null);
+  if (!favs || !Array.isArray(favs.items) || !Array.isArray(favs.lists)) favs = { items: store.get('bookmarks', []), lists: [] };
+  const allFavs = () => favs.lists.reduce((a, l) => a.concat(l.items), favs.items.slice());
+  const saveFavs = () => store.set('favorites', favs);
+  const listOf = id => (id ? favs.lists.find(l => l.id === id) : favs);
   let tfShown = store.get('tfShown', DEFAULT_TF_BAR).filter(k => TFS.some(t => t.k === k));
   let schemeKey = store.get('chartScheme', 'midnight');
   let layoutKey = store.get('layout', '1');
@@ -71,8 +77,8 @@ const Watch = (() => {
     const st = states[idx];
     const node = document.createElement('div');
     node.className = 'pane';
-    node.innerHTML = `<div class="chart-wrap"><div class="legend"></div><div class="chart"></div><div class="chart-msg hidden"></div></div>`;
-    const wrap = node.querySelector('.chart-wrap'), legend = node.querySelector('.legend'), chartEl = node.querySelector('.chart'), msgEl = node.querySelector('.chart-msg');
+    node.innerHTML = `<div class="chart-wrap"><div class="legend"><div class="t"></div><div class="o"></div></div><div class="chart"></div><div class="chart-msg hidden"></div></div>`;
+    const wrap = node.querySelector('.chart-wrap'), legT = node.querySelector('.legend .t'), legO = node.querySelector('.legend .o'), chartEl = node.querySelector('.chart'), msgEl = node.querySelector('.chart-msg');
 
     let bars = [], shift = 0, handle = null, gen = 0, dec = 2, loadingOlder = false, liveState = ['', ''];
     let pendFrom = null, lastDrawn = 0, timer = null, rafPending = false, lastFlush = 0, hoverIdx = null;
@@ -82,7 +88,8 @@ const Watch = (() => {
       autoSize: true,
       layout: { background: { type: 'solid', color: '#0f1419' }, textColor: '#9aa7b6', fontFamily: 'Segoe UI, system-ui, sans-serif' },
       crosshair: { mode: LightweightCharts.CrosshairMode.Normal },
-      timeScale: { rightOffset: 8, barSpacing: 8 },
+      timeScale: { rightOffset: IS_PHONE ? 4 : 8, barSpacing: 8 },
+      handleScale: IS_ANDROID ? { pinch: false } : {},      // own two-finger zoom, see touchGestures()
       localization: { locale: 'en-US' },
     });
     const volSeries = chart.addHistogramSeries({ priceScaleId: 'vol', priceFormat: { type: 'volume' }, lastValueVisible: false, priceLineVisible: false });
@@ -105,7 +112,25 @@ const Watch = (() => {
       else if (c === 'bars') main = chart.addBarSeries({ upColor: s.upBorder, downColor: s.downBorder, thinBars: false, priceFormat: pf });
       else if (c === 'hollow') main = chart.addCandlestickSeries({ upColor: 'rgba(0,0,0,0)', downColor: s.downBody, borderUpColor: s.upBorder, borderDownColor: s.downBorder, wickUpColor: s.upWick, wickDownColor: s.downWick, priceFormat: pf });
       else main = chart.addCandlestickSeries({ upColor: s.upBody, downColor: s.downBody, borderUpColor: s.upBorder, borderDownColor: s.downBorder, wickUpColor: s.upWick, wickDownColor: s.downWick, priceFormat: pf });
+      main.applyOptions({ autoscaleInfoProvider: orig => (wantRange ? { priceRange: { minValue: wantRange[0], maxValue: wantRange[1] } } : orig()) });
       layer.refresh();
+    }
+    // Two-finger price zoom: the chart library only offers automatic or axis-drag scaling, so
+    // during the gesture its automatic scaling is fed the wanted range (it recalculates on
+    // every draw after a time-range change); afterwards the scale is frozen so panning works.
+    let wantRange = null, freeze = 0;
+    const rightScale = () => chart.priceScale('right');
+    function setPriceRange(lo, hi) {
+      if (!main || !(hi > lo)) return;
+      cancelAnimationFrame(freeze); freeze = 0;
+      wantRange = [lo, hi];
+      rightScale().applyOptions({ autoScale: true });
+    }
+    function freezePrice() {
+      if (!wantRange || freeze) return;
+      freeze = requestAnimationFrame(() => { freeze = requestAnimationFrame(() => {
+        freeze = 0; rightScale().applyOptions({ autoScale: false }); wantRange = null;
+      }); });
     }
     function applyScheme() {
       const s = S(), text = s.text || Theme.textColor();
@@ -145,19 +170,23 @@ const Watch = (() => {
     }
 
     // ----- legend -----
+    function legendHead() {
+      const sym = st.sym, on = isFav(sym);
+      legT.innerHTML = `<button class="favstar ${on ? 'on' : ''}" title="${on ? 'Remove from Favorites' : 'Add to Favorites'}">${on ? '★' : '☆'}</button>` +
+        `${esc(sym.code)}<small>${esc(sym.name)} · ${esc(st.tf)} · ${esc(srcLabel(sym.src))}${sym.ex && sym.ex !== srcLabel(sym.src) ? ' · ' + esc(sym.ex) : ''}</small>`;
+    }
+    legT.addEventListener('click', e => { if (e.target.closest('.favstar')) toggleFavorite(st.sym); });
     function updateLegend(idx) {
-      const sym = st.sym;
-      const head = `<div class="t">${esc(sym.code)}<small>${esc(sym.name)} · ${esc(st.tf)} · ${esc(srcLabel(sym.src))}${sym.ex && sym.ex !== srcLabel(sym.src) ? ' · ' + esc(sym.ex) : ''}</small></div>`;
-      if (!bars.length) { legend.innerHTML = head; return; }
+      if (!bars.length) { legO.innerHTML = ''; return; }
       const i = idx == null ? bars.length - 1 : idx;
       const b = bars[i], prev = i > 0 ? bars[i - 1].close : b.open;
       const ch = b.close - prev, pc = prev ? ch / prev * 100 : 0;
       const cls = ch >= 0 ? 'up' : 'down';
-      legend.innerHTML = head +
-        `<div class="o"><span>O <b class="${cls}">${fmtPrice(b.open, dec)}</b></span><span>H <b class="${cls}">${fmtPrice(b.high, dec)}</b></span>` +
+      legO.innerHTML =
+        `<span>O <b class="${cls}">${fmtPrice(b.open, dec)}</b></span><span>H <b class="${cls}">${fmtPrice(b.high, dec)}</b></span>` +
         `<span>L <b class="${cls}">${fmtPrice(b.low, dec)}</b></span><span>C <b class="${cls}">${fmtPrice(b.close, dec)}</b></span>` +
         `<span class="${cls}">${ch >= 0 ? '+' : ''}${fmtPrice(ch, dec)} (${fmtPct(pc)})</span>` +
-        (b.volume ? `<span>Vol <b>${fmtBig(b.volume)}</b></span>` : '') + `</div>`;
+        (b.volume ? `<span>Vol <b>${fmtBig(b.volume)}</b></span>` : '');
     }
     chart.subscribeCrosshairMove(p => {
       if (!p || !p.time || !bars.length) { hoverIdx = null; return updateLegend(null); }
@@ -229,14 +258,57 @@ const Watch = (() => {
     }
 
     // ----- load -----
+    const fitRange = () => {
+      const n = Math.min(150, Math.max(30, Math.round((chartEl.clientWidth || 1000) / 7)));
+      chart.timeScale().setVisibleLogicalRange({ from: bars.length - n, to: bars.length + (IS_PHONE ? 4 : 8) });
+    };
+    // Android, app left the screen: stop the live feed. Coming back loads the bars again
+    // while the old ones stay visible.
+    let paused = false;
+    function suspend() { gen++; paused = true; if (handle) { handle.stop(); handle = null; } clearTimeout(timer); timer = null; pendFrom = null; }
+    async function resume() {
+      if (!paused) return;
+      paused = false;
+      if (!bars.length) return load();
+      const my = ++gen;
+      setStatus('', 'Reconnecting...');
+      let h = null;
+      try {
+        h = SessionPool.get(st.sym, st.tf, isActive);
+        const out = await h.initial();
+        if (my !== gen) { h.stop(); return; }
+        handle = h;
+        const first = out.length ? out[0].time : 0;
+        const ref = bars[bars.length - 1].time, oldN = bars.length;
+        const older = bars.filter(b => b.time < first);
+        const gap = out.findIndex(b => b.time >= ref);
+        if (older.length === oldN) bars = out;                       // away too long: the two do not meet
+        else bars = older.concat(out);
+        const r = chart.timeScale().getVisibleLogicalRange();
+        const follow = !r || r.to >= oldN - 1;
+        const d = bars.length - oldN;
+        main.setData(seriesData()); volSeries.setData(st.vol ? bars.map(volPoint) : []);
+        lastDrawn = bars[bars.length - 1].time; pendFrom = null;
+        if (gap < 0 || older.length === oldN) fitRange();
+        else if (r) chart.timeScale().setVisibleLogicalRange(follow ? { from: r.from + d, to: r.to + d } : r);
+        updateLegend(null); layer.refresh();
+        h.start(b => { if (my === gen) onLiveBar(b); }, (k, t) => { if (my === gen) setStatus(k, t); });
+      } catch (e) {
+        if (h) h.stop();
+        if (my !== gen) return;
+        setStatus('err', e.message);
+        setTimeout(() => { if (my === gen && !document.hidden) { paused = true; resume(); } }, 4000);
+      }
+    }
     async function load() {
       const my = ++gen;
+      paused = false;
       if (handle) { handle.stop(); handle = null; }
       clearTimeout(timer); timer = null; pendFrom = null;
       bars = [];
       setMsg('Loading ' + st.sym.code + ' ' + st.tf + ' from ' + srcLabel(st.sym.src) + '...');
       liveState = ['', 'Loading...']; setStatus(null);
-      updateLegend(null);
+      legendHead(); updateLegend(null);
       layer.setSymbol(st.sym.id);
       let h = null;
       try {
@@ -248,7 +320,7 @@ const Watch = (() => {
           // TradingView failed: use the free fallback source
           const fb = st.sym.fallback;
           setMsg(`${srcLabel(st.sym.src)} failed (${e.message}); loading ${fb.code} from ${srcLabel(fb.src)}...`);
-          st.sym = Object.assign({}, fb); saveStates(); if (isActive()) syncToolbar();
+          st.sym = Object.assign({}, fb); saveStates(); legendHead(); if (isActive()) syncToolbar();
           layer.setSymbol(st.sym.id);
           h = SessionPool.get(st.sym, st.tf, isActive); out = await h.initial();
         }
@@ -261,7 +333,8 @@ const Watch = (() => {
         makeMain();
         chart.applyOptions({ timeScale: { timeVisible: isIntraday(st.tf), secondsVisible: false } });
         render(0);
-        chart.timeScale().setVisibleLogicalRange({ from: bars.length - 150, to: bars.length + 8 });
+        rightScale().applyOptions({ autoScale: true });
+        fitRange();
         setMsg('');
         setStatus('', 'Loaded');
         h.start(b => { if (my === gen) onLiveBar(b); }, (k, t) => { if (my === gen) setStatus(k, t); });
@@ -297,13 +370,76 @@ const Watch = (() => {
       finally { loadingOlder = false; }
     });
 
+    if (IS_ANDROID) touchGestures();
+    // Two fingers: spread sideways = time zoom, up/down = price zoom, diagonal = both; moving
+    // both fingers pans. Double tap = back to the automatic view. One-finger panning, dragging
+    // the scales and press-and-hold for the crosshair are handled by the chart itself.
+    function touchGestures() {
+      let g = null, blocked = false, tap = null, lastTap = null;
+      const xy = t => { const r = wrap.getBoundingClientRect(); return { x: t.clientX - r.left, y: t.clientY - r.top }; };
+      const lg = v => (st.log ? Math.log(v) : v), ex = v => (st.log ? Math.exp(v) : v);
+      function begin(e) {
+        const a = xy(e.touches[0]), b = xy(e.touches[1]);
+        const dx = Math.abs(a.x - b.x), dy = Math.abs(a.y - b.y);
+        const r = chart.timeScale().getVisibleLogicalRange();
+        const H = wrap.clientHeight - chart.timeScale().height(), W = wrap.clientWidth - rightScale().width();
+        const m = rightScale().options().scaleMargins, yTop = H * m.top, yBot = H * (1 - m.bottom);
+        const pT = main && main.coordinateToPrice(yTop), pB = main && main.coordinateToPrice(yBot);
+        if (!r || pT == null || pB == null) return null;
+        const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+        return { time: dx * 1.8 >= dy, price: dy * 1.8 >= dx, dx: Math.max(dx, 24), dy: Math.max(dy, 24), mid, r, W, yTop, yBot, top: lg(pT), bot: lg(pB) };
+      }
+      wrap.addEventListener('touchstart', e => {
+        if (e.target.closest('button, .drawprops')) return;
+        if (e.touches.length === 1) { const p = xy(e.touches[0]); tap = { p, t: Date.now() }; blocked = false; return; }
+        tap = null; lastTap = null;
+        if (layer.busy()) return;                 // a drawing is being moved
+        e.preventDefault();                       // the chart still sees the second finger, so it drops its press-and-hold timer
+        blocked = true;
+        g = e.touches.length === 2 && bars.length ? begin(e) : null;
+      }, { capture: true, passive: false });
+      wrap.addEventListener('touchmove', e => {
+        if (tap) { const p = xy(e.touches[0]); if (Math.hypot(p.x - tap.p.x, p.y - tap.p.y) > 10) tap = null; }
+        if (!blocked) return;
+        e.preventDefault(); e.stopPropagation();
+        if (!g || e.touches.length !== 2) return;
+        const a = xy(e.touches[0]), b = xy(e.touches[1]);
+        const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+        const span = g.r.to - g.r.from;
+        const kx = g.time ? Math.max(24, Math.abs(a.x - b.x)) / g.dx : 1;
+        const ns = Math.max(8, Math.min(5000, span / kx));
+        const at = g.r.from + span * g.mid.x / g.W;          // the bar under the fingers stays there
+        const from = at - ns * mid.x / g.W;
+        if (g.price) {
+          const ky = Math.max(24, Math.abs(a.y - b.y)) / g.dy;
+          const per = (g.top - g.bot) / (g.yBot - g.yTop);   // price per pixel at the start
+          const atP = g.top - (g.mid.y - g.yTop) * per, np = per / Math.max(0.05, Math.min(20, ky));
+          setPriceRange(ex(atP - (g.yBot - mid.y) * np), ex(atP + (mid.y - g.yTop) * np));
+        }
+        chart.timeScale().setVisibleLogicalRange({ from, to: from + ns });
+        layer.refresh();
+      }, { capture: true, passive: false });
+      const end = e => {
+        if (e.touches.length < 2) { g = null; freezePrice(); }
+        if (e.touches.length) return;
+        blocked = false;
+        const t = tap; tap = null;
+        if (!t || e.type === 'touchcancel' || Date.now() - t.t > 250 || layer.tookTap()) { lastTap = null; return; }
+        const inChart = t.p.x < wrap.clientWidth - rightScale().width() && t.p.y < wrap.clientHeight - chart.timeScale().height();
+        if (inChart && lastTap && t.t - lastTap.t < 350 && Math.hypot(t.p.x - lastTap.p.x, t.p.y - lastTap.p.y) < 40) { lastTap = null; P.fit(); }
+        else lastTap = inChart ? t : null;
+      };
+      wrap.addEventListener('touchend', end, true);
+      wrap.addEventListener('touchcancel', end, true);
+    }
+
     // clicking a window makes it the one the toolbar works on
     node.addEventListener('pointerdown', () => setActive(P), true);
 
     const P = {
       node, idx,
       get st() { return st; },
-      load, flushNow, statusHtml,
+      load, flushNow, statusHtml, legendHead, suspend, resume,
       setSym(s) { st.sym = Object.assign({}, s); saveStates(); load(); },
       setTf(k) { st.tf = k; saveStates(); load(); },
       setType(c) { st.ctype = c; saveStates(); if (bars.length) { makeMain(); render(0); } else makeMain(); },
@@ -315,8 +451,9 @@ const Watch = (() => {
       },
       scheme() { applyScheme(); makeMain(); if (bars.length) render(0); },
       fit() {
-        if (bars.length) chart.timeScale().setVisibleLogicalRange({ from: bars.length - 150, to: bars.length + 8 });
-        chart.priceScale('right').applyOptions({ autoScale: true });
+        if (bars.length) fitRange();
+        rightScale().applyOptions({ autoScale: true });
+        layer.refresh();
       },
       onActive(on) { node.classList.toggle('active', on); if (on) { Draw.setActive(layer); flushNow(); } },
       destroy() {
@@ -441,23 +578,23 @@ const Watch = (() => {
     refreshStar(); renderTfBar(); renderSide(); renderStatus(); renderChartBtn();
   }
 
-  // ----- recent / bookmarks -----
-  const isBm = s => bookmarks.some(b => b.id === s.id);
+  // ----- recent / Favorites -----
+  const isFav = s => allFavs().some(b => b.id === s.id);
   function pushRecent(s) {
     recent = [s].concat(recent.filter(r => r.id !== s.id)).slice(0, 30);
     store.set('recent', recent);
   }
-  function toggleBookmark(s) {
-    if (isBm(s)) bookmarks = bookmarks.filter(b => b.id !== s.id);
-    else bookmarks = bookmarks.concat([s]);
-    store.set('bookmarks', bookmarks);
-    renderSide(); refreshStar();
+  function favsChanged() { saveFavs(); renderSide(); refreshStar(); panes.forEach(p => p.legendHead()); }
+  function toggleFavorite(s) {
+    if (isFav(s)) { for (const l of [favs, ...favs.lists]) l.items = l.items.filter(b => b.id !== s.id); }
+    else favs.items.push(Object.assign({}, s));
+    favsChanged();
   }
   function refreshStar() {
-    const s = A().st.sym;
-    el.star.classList.toggle('on', isBm(s));
-    el.star.textContent = isBm(s) ? '★' : '☆';
-    el.star.title = isBm(s) ? 'Remove bookmark' : 'Bookmark this symbol';
+    const on = isFav(A().st.sym);
+    el.star.classList.toggle('on', on);
+    el.star.textContent = on ? '★' : '☆';
+    el.star.title = on ? 'Remove from Favorites' : 'Add to Favorites';
   }
   function rowHtml(s, listName) {
     const q = quotes[s.id];
@@ -468,19 +605,154 @@ const Watch = (() => {
       `<span class="c">${esc(s.code)}</span><span class="p">${q && q.price != null ? fmtPrice(q.price) : ''}</span>` +
       `<span class="n">${esc(srcLabel(s.src))} · ${esc(s.name)}</span><span class="x ${cls}">${q && q.chg != null ? fmtPct(q.chg) : ''}</span></div>`;
   }
+  let renaming = null, dragging = null, pressed = false, late = false;          // the lists are not redrawn under the user's hands
   function renderSide() {
-    el.bmList.innerHTML = bookmarks.length ? bookmarks.map(s => rowHtml(s, 'bm')).join('') : '<div class="empty">Click ☆ to bookmark a symbol</div>';
+    if (renaming || dragging) return;
+    if (pressed) { late = true; return; }
+    const rows = l => l.items.map(s => rowHtml(s, 'fav')).join('');
+    el.favList.innerHTML =
+      favs.lists.map(l => `<div class="flist ${l.open === false ? 'shut' : ''}" data-l="${esc(l.id)}"><div class="fhead" title="Click to open or close, drag to reorder">` +
+        `<span class="tri">▼</span><span class="fn">${esc(l.name)}</span><span class="cnt">${l.items.length}</span>` +
+        `<button class="fb" data-act="ren" title="Rename list">✎</button><button class="fb" data-act="del" title="Delete list (its symbols stay in Favorites)">✕</button></div>` +
+        `<div class="fitems">${rows(l) || '<div class="empty">Drag symbols here</div>'}</div></div>`).join('') +
+      `<div class="floose" data-l="">${rows(favs) || (favs.lists.length ? '' : '<div class="empty">Click ☆ next to a symbol to add it</div>')}</div>`;
     el.recentList.innerHTML = recent.map(s => rowHtml(s, 'recent')).join('');
   }
   function sideClick(e) {
+    if (Date.now() - dragEnd < 300) return;       // the click that ends a drag
+    const act = e.target.closest('[data-act]'), box = e.target.closest('.flist');
+    if (act) {
+      const l = listOf(box.dataset.l);
+      if (act.dataset.act === 'ren') return rename(l);
+      favs.items = favs.items.concat(l.items);
+      favs.lists = favs.lists.filter(x => x !== l);
+      return favsChanged();
+    }
+    if (e.target.closest('.fhead')) {
+      if (renaming) return;
+      const l = listOf(box.dataset.l);
+      l.open = l.open === false; saveFavs(); renderSide();
+      return;
+    }
     const r = e.target.closest('.row');
     if (!r) return;
-    const list = r.dataset.list === 'bm' ? bookmarks : recent;
-    const s = list.find(x => x.id === r.dataset.id);
-    if (s) open(s);
+    const s = (r.dataset.list === 'fav' ? allFavs() : recent).find(x => x.id === r.dataset.id);
+    if (s) { open(s); if (IS_PHONE) sideOpen(false); }
   }
-  el.bmList.addEventListener('click', sideClick);
+  el.favList.addEventListener('click', sideClick);
   el.recentList.addEventListener('click', sideClick);
+  function rename(l) {
+    renderSide();
+    const box = [...el.favList.querySelectorAll('.flist')].find(n => n.dataset.l === l.id);
+    const inp = document.createElement('input');
+    inp.className = 'fname'; inp.value = l.name; inp.maxLength = 40; inp.spellcheck = false;
+    box.querySelector('.fn').replaceWith(inp);
+    renaming = l;
+    inp.focus(); inp.select();
+    let over = false;
+    const done = ok => {
+      if (over) return;
+      over = true; renaming = null;
+      if (ok && inp.value.trim()) l.name = inp.value.trim();
+      saveFavs(); renderSide();
+    };
+    inp.addEventListener('keydown', e => { e.stopPropagation(); if (e.key === 'Enter') done(true); else if (e.key === 'Escape') done(false); });
+    inp.addEventListener('blur', () => done(true));
+  }
+  $('newList').addEventListener('click', () => {
+    let n = favs.lists.length + 1;
+    while (favs.lists.some(l => l.name === 'List ' + n)) n++;
+    const l = { id: 'l' + Date.now().toString(36), name: 'List ' + n, open: true, items: [] };
+    favs.lists.unshift(l); saveFavs();
+    rename(l);
+  });
+
+  // drag a symbol into a list, or a list head to reorder (touch: press and hold first)
+  let dragEnd = 0;
+  function dropSpot(x, y) {
+    const n = document.elementFromPoint(x, y);
+    const box = n && n.closest('#favList [data-l]');
+    if (!box) return n && n.closest('#favCard') ? { box: el.favList.querySelector('.floose'), before: null } : null;
+    const row = n.closest('.row');
+    if (!row) return { box, before: null };
+    const r = row.getBoundingClientRect();
+    return { box, before: y < r.top + r.height / 2 ? row : row.nextElementSibling };
+  }
+  el.favList.addEventListener('pointerdown', e => {
+    if (e.button !== 0 || !e.isPrimary || renaming || e.target.closest('button, input')) return;
+    const head = e.target.closest('.fhead'), row = e.target.closest('.row');
+    if (!head && !row) return;
+    const src = head ? head.parentNode : row, x0 = e.clientX, y0 = e.clientY, touch = e.pointerType === 'touch';
+    let ghost = null, hold = null, mark = null;
+    pressed = true;
+    const start = () => {
+      dragging = src;
+      ghost = document.createElement('div');
+      ghost.className = 'dragghost'; ghost.textContent = head ? head.querySelector('.fn').textContent : row.querySelector('.c').textContent;
+      document.body.appendChild(ghost); src.classList.add('drag');
+      if (touch && navigator.vibrate) navigator.vibrate(15);
+      place(x0, y0);
+    };
+    const clear = () => { if (mark) mark.classList.remove('dropin', 'dropat'); mark = null; };
+    const place = (x, y) => {
+      ghost.style.transform = `translate(${x + 10}px, ${y - (touch ? 44 : 10)}px)`;
+      clear();
+      const d = dropSpot(x, y);
+      if (!d) return;
+      if (head) { mark = d.box; mark.classList.add('dropat'); }
+      else { mark = d.before || d.box; mark.classList.add(d.before ? 'dropat' : 'dropin'); }
+      const c = el.side.getBoundingClientRect();
+      if (y > c.bottom - 40) el.side.scrollTop += 8; else if (y < c.top + 40) el.side.scrollTop -= 8;
+    };
+    const move = ev => {
+      if (!ev.isPrimary) return;
+      const far = Math.hypot(ev.clientX - x0, ev.clientY - y0) > 6;
+      if (!dragging) { if (!far) return; if (touch) return stop(); start(); }
+      place(ev.clientX, ev.clientY);
+    };
+    const noScroll = ev => { if (dragging) ev.preventDefault(); };
+    const stop = () => {
+      clearTimeout(hold); clear(); pressed = false;
+      window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up); window.removeEventListener('pointercancel', stop);
+      el.favList.removeEventListener('touchmove', noScroll);
+      if (ghost) ghost.remove();
+      src.classList.remove('drag');
+      if (dragging) { dragging = null; dragEnd = Date.now(); late = false; renderSide(); }
+      else if (late) { late = false; setTimeout(renderSide, 150); }        // after the click of this tap
+    };
+    const up = ev => {
+      const d = dragging && dropSpot(ev.clientX, ev.clientY);
+      if (d && head) {
+        const l = listOf(src.dataset.l), rest = favs.lists.filter(x => x !== l);
+        const at = rest.findIndex(x => x.id === d.box.dataset.l);
+        if (d.box !== src) { rest.splice(at < 0 ? rest.length : at, 0, l); favs.lists = rest; saveFavs(); }
+      } else if (d) {
+        const id = row.dataset.id, s = allFavs().find(x => x.id === id), bid = d.before && d.before.dataset.id;
+        if (s && bid !== id) {
+          for (const l of [favs, ...favs.lists]) l.items = l.items.filter(x => x.id !== id);
+          const to = listOf(d.box.dataset.l), at = bid ? to.items.findIndex(x => x.id === bid) : -1;
+          to.items.splice(at < 0 ? to.items.length : at, 0, s);
+          saveFavs();
+        }
+      }
+      stop();
+    };
+    window.addEventListener('pointermove', move); window.addEventListener('pointerup', up); window.addEventListener('pointercancel', stop);
+    if (touch) { el.favList.addEventListener('touchmove', noScroll, { passive: false }); hold = setTimeout(start, 350); }
+  });
+  el.favList.addEventListener('contextmenu', e => { if (IS_ANDROID) e.preventDefault(); });
+
+  // hide / show the whole left panel (phone: a drawer over the chart)
+  function sideOpen(on) {
+    document.body.classList.toggle('side-off', !on);
+    if (!IS_PHONE) store.set('sideHidden', !on);
+    else if (on) { renderSide(); refreshQuotes(); }
+  }
+  const sideIsOpen = () => !document.body.classList.contains('side-off');
+  $('sideHide').addEventListener('click', () => sideOpen(false));
+  $('sideShow').addEventListener('click', () => sideOpen(true));
+  $('sideBack').addEventListener('click', () => sideOpen(false));
+  sideOpen(IS_PHONE ? false : !store.get('sideHidden', false));
 
   let quoting = false;
   async function refreshQuotes() {
@@ -488,7 +760,7 @@ const Watch = (() => {
     quoting = true;
     const all = [];
     const seen = new Set();
-    for (const s of bookmarks.concat(recent.slice(0, 15))) if (!seen.has(s.id)) { seen.add(s.id); all.push(s); }
+    for (const s of allFavs().concat(recent.slice(0, 15))) if (!seen.has(s.id)) { seen.add(s.id); all.push(s); }
     let i = 0;
     const worker = async () => {
       while (i < all.length) {
@@ -502,7 +774,7 @@ const Watch = (() => {
   }
 
   // ----- search dropdown -----
-  const GROUP_ORDER = ['Bookmarks & recent', 'TradingView · live broker & exchange feeds', ...CRYPTO_SOURCES.map(s => s.label), 'Yahoo Finance', 'Vietnam · VNDirect'];
+  const GROUP_ORDER = ['Favorites & recent', 'TradingView · live broker & exchange feeds', ...CRYPTO_SOURCES.map(s => s.label), 'Yahoo Finance', 'Vietnam · VNDirect'];
   let items = [], selIdx = -1, searchTimer = null, searchGen = 0, groups = {}, searching = false;
   function showDrop() {
     items = [];
@@ -513,7 +785,7 @@ const Watch = (() => {
       html += `<div class="grp">${esc(title)} <span>${list.length}</span></div>`;
       for (const s of list) {
         html += `<div class="it" data-i="${items.length}"><span class="code">${esc(s.code)}</span><span class="nm">${esc(s.name)}</span>` +
-          `<span class="src">${esc(s.ex || srcLabel(s.src))}</span><span class="bm">${isBm(s) ? '★' : ''}</span></div>`;
+          `<span class="src">${esc(s.ex || srcLabel(s.src))}</span><span class="bm">${isFav(s) ? '★' : ''}</span></div>`;
         items.push(s);
       }
     }
@@ -524,16 +796,16 @@ const Watch = (() => {
     selIdx = -1;
   }
   function hideDrop() { el.drop.classList.add('hidden'); }
-  function defaultDrop() { groups = { 'Bookmarks & recent': bookmarks.concat(recent.filter(r => !isBm(r))) }; searching = false; showDrop(); }
+  function defaultDrop() { groups = { 'Favorites & recent': allFavs().concat(recent.filter(r => !isFav(r))) }; searching = false; showDrop(); }
   el.input.addEventListener('focus', () => { el.input.select(); if (!el.input.value.trim()) defaultDrop(); });
   el.input.addEventListener('input', () => {
     clearTimeout(searchTimer);
     const q = el.input.value.trim();
     if (!q) return defaultDrop();
     const ql = q.toLowerCase();
-    const local = bookmarks.concat(recent).filter((s, i, a) => a.findIndex(x => x.id === s.id) === i &&
+    const local = allFavs().concat(recent).filter((s, i, a) => a.findIndex(x => x.id === s.id) === i &&
       (s.code.toLowerCase().includes(ql) || s.name.toLowerCase().includes(ql)));
-    groups = { 'Bookmarks & recent': local };
+    groups = { 'Favorites & recent': local };
     searching = true;
     showDrop();
     searchTimer = setTimeout(async () => {
@@ -575,6 +847,8 @@ const Watch = (() => {
     const tf = A().st.tf;
     const keys = TFS.map(t => t.k).filter(k => tfShown.includes(k) || k === tf);
     el.tfBar.innerHTML = keys.map(k => `<button data-tf="${k}" class="${k === tf ? 'active' : ''}">${k}</button>`).join('');
+    const on = el.tfBar.querySelector('.active');
+    if (on && IS_PHONE) el.tfBar.scrollLeft = on.offsetLeft - el.tfBar.clientWidth / 2 + on.offsetWidth / 2;
   }
   el.tfBar.addEventListener('click', e => {
     const b = e.target.closest('button');
@@ -627,7 +901,7 @@ const Watch = (() => {
       `<label class="row chkrow"><input type="checkbox" data-f="vol" ${st.vol ? 'checked' : ''}> Volume</label>` +
       `<label class="row chkrow"><input type="checkbox" data-f="log" ${st.log ? 'checked' : ''}> Log scale</label>` +
       `<div class="pop-head">Colour scheme <span class="muted">(all charts)</span></div>` +
-      `<div class="schemes">${CHART_SCHEMES.map(s => `<button class="scb ${s.k === schemeKey ? 'on' : ''}" data-sc="${s.k}">${schemeIcon(s)}<span>${s.n}</span></button>`).join('')}</div>`;
+      `<div class="schemes">${CHART_SCHEMES.map(s => `<button class="scb ${s.k === schemeKey ? 'on' : ''}" data-sc="${s.k}">${schemeIcon(chartScheme(s.k))}<span>${s.n}</span></button>`).join('')}</div>`;
   }
   el.chartBtn.addEventListener('click', e => {
     e.stopPropagation();
@@ -649,9 +923,10 @@ const Watch = (() => {
     else if (f === 'log') A().setLog(e.target.checked);
   });
 
-  document.addEventListener('pointerdown', () => { el.tfPop.classList.add('hidden'); el.chartPop.classList.add('hidden'); el.winPop.classList.add('hidden'); });
+  document.addEventListener('pointerdown', closePops);
+  function closePops() { let any = false; for (const p of [el.tfPop, el.chartPop, el.winPop]) { if (!p.classList.contains('hidden')) any = true; p.classList.add('hidden'); } return any; }
   el.fit.addEventListener('click', () => A().fit());
-  el.star.addEventListener('click', () => toggleBookmark(A().st.sym));
+  el.star.addEventListener('click', () => toggleFavorite(A().st.sym));
 
   // typing a letter anywhere on the chart page jumps to the search box
   document.addEventListener('keydown', e => {
@@ -661,7 +936,10 @@ const Watch = (() => {
   });
 
   // app shown again: draw what came in meanwhile
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) panes.forEach(p => p.flushNow()); });
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) { panes.forEach(p => { p.flushNow(); p.resume(); }); if (IS_ANDROID) refreshQuotes(); }
+    else if (IS_ANDROID) { panes.forEach(p => p.suspend()); TvMux.shut(); }      // no network while the app is off screen
+  });
 
   // ---------- public ----------
   function open(s) {
@@ -680,8 +958,8 @@ const Watch = (() => {
     setInterval(refreshQuotes, 30000);
   }
   return {
-    init, open,
-    onTheme() { if (schemeKey === 'clear') panes.forEach(p => p.scheme()); },
+    init, open, closePops, sideOpen, sideIsOpen,
+    onTheme() { if (schemeKey === 'clear' || schemeKey === 'auto') { panes.forEach(p => p.scheme()); if (active) renderChartBtn(); } },
     onPerf() { panes.forEach(p => p.flushNow()); renderStatus(); },
   };
 })();

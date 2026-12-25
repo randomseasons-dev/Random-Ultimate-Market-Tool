@@ -278,6 +278,14 @@ const TvMux = (() => {
   return {
     async join(id, h) { await ensure(); subs.set(id, h); },
     send(m, p) { if (sock) sock.send(tvFrame({ m, p })); },
+    // app left the screen (Android): drop the connection; it is opened again on the next use
+    shut() {
+      const s = sock, all = [...subs.values()];
+      if (!s) return;
+      sock = null; opening = null; subs.clear();
+      s.close();
+      all.forEach(h => { try { h.onClose('paused'); } catch (e) { } });
+    },
     leave(id, delMsg) { if (subs.delete(id) && sock && delMsg) sock.send(tvFrame({ m: delMsg, p: [id] })); },
   };
 })();
